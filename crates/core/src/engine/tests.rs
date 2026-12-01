@@ -2006,7 +2006,19 @@ fn delete_dir_fixture(name: &str) -> (Fixture, Engine<Counting>) {
     write(f.local("top/gone/deep/two.txt"), "second one", 100);
     write(f.local("top/gone/three.txt"), "third", 100);
     assert!(e.full_scan().errors.is_empty());
+    e.purge_folders = true;
     (f, e)
+}
+
+#[test]
+fn a_cloud_that_hides_files_from_listings_never_purges_a_folder() {
+    let (f, mut e) = delete_dir_fixture("dir-purge-hidden");
+    e.purge_folders = false;
+    fs::remove_dir_all(f.local("top/gone")).unwrap();
+    let r = e.full_scan();
+    assert!(r.errors.is_empty() && r.aborted.is_none(), "{r:?}");
+    assert_eq!(Counting::n(&e.remote.purges), 0);
+    assert_eq!(Counting::n(&e.remote.deletes), 3);
 }
 
 #[test]
@@ -2663,8 +2675,9 @@ fn a_whole_folder_vanishing_stops_the_run_even_under_the_account_wide_share() {
     }
     assert!(f.engine.full_scan().errors.is_empty());
     // An unmounted disk inside the folder: 12 of 112 files, far below 50%, but all of `disk/`. Its mount point stays.
-    fs::remove_dir_all(f.local("disk")).unwrap();
-    fs::create_dir(f.local("disk")).unwrap();
+    for i in 0..12 {
+        fs::remove_file(f.local(&format!("disk/f{i}.txt"))).unwrap();
+    }
     let r = f.engine.full_scan();
     assert_eq!(r.aborted.as_ref().map(|a| a.0), Some(12), "{r:?}");
     assert!(f.remote("disk/f0.txt").exists(), "nothing was deleted in the cloud");
@@ -2681,8 +2694,9 @@ fn a_nested_folder_vanishing_stops_the_run_too() {
         write(f.local(&format!("media/disk2/f{i}.txt")), &"x".repeat(i + 1), 100);
     }
     assert!(f.engine.full_scan().errors.is_empty());
-    fs::remove_dir_all(f.local("media/disk2")).unwrap();
-    fs::create_dir(f.local("media/disk2")).unwrap();
+    for i in 0..40 {
+        fs::remove_file(f.local(&format!("media/disk2/f{i}.txt"))).unwrap();
+    }
     let r = f.engine.full_scan();
     assert_eq!(r.aborted.as_ref().map(|a| a.0), Some(40), "{r:?}");
     assert!(
@@ -3562,6 +3576,26 @@ fn a_folder_left_empty_looks_like_an_unmounted_drive_and_stops_with_its_name() {
 }
 
 #[test]
+fn a_folder_replaced_by_a_new_one_is_not_a_wiped_folder() {
+    let mut f = folder_synced("wipe-replaced");
+    // Birth times come from a coarse clock.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::remove_dir_all(f.local("d")).unwrap();
+    fs::create_dir(f.local("d")).unwrap();
+    if fs::metadata(f.local("d")).unwrap().created().is_err() {
+        eprintln!("skipped: no birth time on this filesystem");
+        return;
+    }
+    let paths: Vec<String> = (0..12).map(|i| format!("d/f{i}.txt")).collect();
+    // A run in between (the clone's own files arriving) must not bring the stop back.
+    write(f.local("later.txt"), "x", 100);
+    f.engine.sync_paths(&["later.txt".to_string()]);
+    let r = f.engine.sync_paths(&paths);
+    assert!(r.aborted.is_none() && r.errors.is_empty(), "{r:?}");
+    assert!(!f.remote("d/f0.txt").exists() && f.remote("later.txt").exists());
+}
+
+#[test]
 fn a_folder_wiped_in_the_cloud_still_stops_though_it_exists_here() {
     let mut f = folder_synced("wipe-cloud");
     for i in 0..12 {
@@ -3644,6 +3678,20 @@ fn restore_brings_files_deleted_here_back_down() {
 }
 
 #[test]
+fn restore_by_a_run_of_paths_brings_the_files_back() {
+    let mut f = folder_synced("restore-paths");
+    let paths: Vec<String> = (0..12).map(|i| format!("d/f{i}.txt")).collect();
+    for p in &paths {
+        fs::remove_file(f.local(p)).unwrap();
+    }
+    assert!(f.engine.sync_paths(&paths).aborted.is_some());
+    f.engine.restore = true;
+    let r = f.engine.sync_paths(&paths);
+    assert!(r.aborted.is_none() && r.errors.is_empty(), "{r:?}");
+    assert!(paths.iter().all(|p| f.local(p).exists() && f.remote(p).exists()));
+}
+
+#[test]
 fn restore_never_uploads_from_a_mirror() {
     let mut f = Fixture::new("restore-mirror");
     f.engine.download_only = true;
@@ -3678,15 +3726,33 @@ fn confirmed_deletes_are_capped_at_the_count_the_card_showed() {
 fn confirmed_deletes_are_limited_to_the_paths_the_stopped_run_held() {
     let mut f = cloud_loses("confirm-paths", 8);
     let set = |names: &[usize]| names.iter().map(|i| format!("f{i}.txt")).collect();
-    // Same count as the card showed (8), but f7 was not on it and f9 was: another file went missing meanwhile.
-    f.engine.confirmed_deletes = Some(8);
-    f.engine.confirmed_paths = Some(set(&[0, 1, 2, 3, 4, 5, 6, 9]));
+    // Only 2 of the 8 were on the card: the other 6 are over half of the 10 files that stay after those.
+    f.engine.confirmed_deletes = Some(2);
+    f.engine.confirmed_paths = Some(set(&[0, 1]));
     let r = f.engine.full_scan();
     assert!(r.aborted.is_some(), "{r:?}");
     assert!(f.local("f7.txt").exists(), "nothing was deleted");
-    f.engine.confirmed_paths = Some(set(&[0, 1, 2, 3, 4, 5, 6, 7]));
+    // One file that went missing meanwhile is an ordinary delete.
+    f.engine.confirmed_deletes = Some(7);
+    f.engine.confirmed_paths = Some(set(&[0, 1, 2, 3, 4, 5, 6]));
     let r = f.engine.full_scan();
     assert!(r.aborted.is_none() && !f.local("f7.txt").exists(), "{r:?}");
+}
+
+#[test]
+fn a_confirmation_does_not_cover_another_wiped_folder() {
+    let mut f = folder_synced("confirm-folder");
+    for i in 0..12 {
+        fs::remove_file(f.local(&format!("d/f{i}.txt"))).unwrap();
+    }
+    f.engine.confirmed_deletes = Some(1);
+    f.engine.confirmed_paths = Some(["top0.txt".to_string()].into());
+    let r = f.engine.full_scan();
+    assert!(r.aborted.is_some() && f.remote("d/f0.txt").exists(), "{r:?}");
+    f.engine.confirmed_deletes = Some(12);
+    f.engine.confirmed_paths = Some((0..12).map(|i| format!("d/f{i}.txt")).collect());
+    let r = f.engine.full_scan();
+    assert!(r.aborted.is_none() && !f.remote("d/f0.txt").exists(), "{r:?}");
 }
 
 /// A cloud that records every `stat` and fails it for the path `fail`.

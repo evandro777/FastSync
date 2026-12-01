@@ -2,6 +2,7 @@
 //! inotify (local edits), the provider's delta feed (remote edits) and timers (safety nets, retries).
 use std::{
     collections::BTreeSet,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -402,8 +403,7 @@ impl Retry {
             self.escalate(now);
         }
     }
-    /// Makes the retry a full scan: a stopped run's decision (delete or restore) is only carried out and cleared by a
-    /// clean whole comparison, not by the paths that failed in it.
+    /// Makes the retry a full scan: for a stopped run's decision that is still pending (see `carried_out`).
     fn escalate(&mut self, now: Instant) {
         (self.full, self.paths, self.dirs) = (true, BTreeSet::new(), BTreeSet::new());
         if self.at.is_none() {
@@ -449,10 +449,7 @@ pub(crate) enum DirOp {
     Drop(String),
 }
 
-/// True when `p` is `q` or lies inside it.
-fn inside(p: &str, q: &str) -> bool {
-    p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('/'))
-}
+use crate::engine::is_within as inside;
 
 /// The folder map (id -> path) as `ops` leave it, in order: what the next batch is resolved against while the ops are
 /// not saved yet. The same rules as `save_dir_ops`, which does it to the DB.
@@ -655,6 +652,10 @@ fn work<R: Remote + 'static>(
     on_status: Arc<dyn Fn(Status) + Send + Sync>,
     on_conflicts: &(dyn Fn(usize, String) + Send + Sync),
 ) -> Result<(), String> {
+    // An empty or relative folder would sync the working directory, often the home folder.
+    if !acct.has_folder() {
+        return Err("this account has no local folder".into());
+    }
     let root = PathBuf::from(&acct.local);
     let dir = account_dir(&acct.id).ok_or("no data folder")?;
     crate::files::create_private_dir(&dir).map_err(|e| e.to_string())?;
@@ -669,7 +670,7 @@ fn work<R: Remote + 'static>(
     // A claim that fails (another install has the folder) must not end the worker: it starts paused with the error, and
     // Resume tries again once the other one lets go.
     let mut claim_error = None;
-    let mut folder_lock = if acct.paused {
+    let folder_lock = if acct.paused {
         None
     } else {
         claim_folder(&root, &db).map_err(|e| claim_error = Some(e)).ok()
@@ -686,6 +687,7 @@ fn work<R: Remote + 'static>(
         engine.excluded.push("Personal Vault".into());
     }
     engine.case_blind = matches!(acct.kind.as_str(), "dropbox" | "onedrive");
+    engine.purge_folders = matches!(acct.kind.as_str(), "dropbox" | "mega");
     engine.download_only = acct.download_only;
     engine.cancel = cancel.clone();
     engine.files = files.clone();
@@ -697,10 +699,9 @@ fn work<R: Remote + 'static>(
     // Unreadable rules (UTF-16 from a Windows editor, no permission) must not start as "no rules": the first scan
     // would upload everything they hide.
     // (This worker ends here: only a restart or saving the account starts it again.)
-    let mut rules_text = read_rules(&root).map_err(|e| format!("{e} (fix it and restart FastSync)"))?;
-    let mut rules_bad = false;
+    let rules_text = read_rules(&root).map_err(|e| format!("{e} (fix it and restart FastSync)"))?;
     engine.ignore = Rules::parse(&rules_text);
-    let mut excluded_key = format!("{}\n\0\n{rules_text}", acct.excluded.join("\n"));
+    let excluded_key = format!("{}\n\0\n{rules_text}", acct.excluded.join("\n"));
     let excluded_changed = engine.db.meta("excluded").ok().flatten().unwrap_or_default() != excluded_key;
     let stop = Arc::new(AtomicBool::new(false));
     // Also raised when this worker ends by a panic, or the feed's poller would keep polling the provider for good.
@@ -748,16 +749,12 @@ fn work<R: Remote + 'static>(
     }
     let watching_ok = watching.is_ok();
     timer(tx.clone(), WALK_TICK, || Event::Walk);
-    let mut last_walk: Option<Instant> = None;
-    // When the last full scan ended (any cause), for `scan_due`.
-    let mut last_full_end: Option<Instant> = None;
 
     // Remote edits: the provider's feed, or a periodic full scan.
     let kind = acct.kind.clone();
     let id = acct.id.clone();
     let token_rc = rc.clone();
     let token: delta::Token = Box::new(move || token_rc.token(&id).map(|t| t.0));
-    let mut root_id = None;
     // A feed with no saved cursor sends `Reset(first cursor)`, which makes the first full scan. Starting one on our own
     // too let the cursor arrive during it, and that late `Reset` ran a second scan right after (11 min on 100k files).
     let mut waits_cursor = false;
@@ -777,10 +774,8 @@ fn work<R: Remote + 'static>(
         }
     }
 
-    let mut paused = acct.paused || claim_error.is_some();
-    // A stopped run waits here for the user, however long and across restarts: nothing below runs until `resolution`.
-    let mut held = Held::load(&engine.db);
-    let mut resolution: Option<Decision> = None;
+    let paused = acct.paused || claim_error.is_some();
+    let held = Held::load(&engine.db);
     if let Some(e) = claim_error {
         on_status(Status::Error(e));
     } else if paused {
@@ -788,11 +783,7 @@ fn work<R: Remote + 'static>(
     } else if let Some(h) = &held {
         on_status(h.status());
     }
-    // `pending`: paths from inotify; `feed_paths`: paths from the cloud's feed (see `Engine::paths_to_sync`).
-    let (mut pending, mut feed_paths) = (BTreeSet::new(), BTreeSet::new());
-    // Renames the watcher saw, for the next run of paths only (`Engine.local_moves`).
-    let mut moves: Vec<(String, String)> = Vec::new();
-    // Cloud folders the feed reported without their contents (a new or moved Dropbox folder): listed alone by the run.
+    let mut feed_paths = BTreeSet::new();
     let mut feed_dirs: BTreeSet<String> = BTreeSet::new();
     // Only the rules file changed since the last settled scan, and the feed covers the cloud: the files it concerns are
     // looked at by path (below), no scan of everything. Needs a saved cursor, or the first `Reset` scans anyway.
@@ -801,10 +792,7 @@ fn work<R: Remote + 'static>(
         .flatten();
     // Not yet while waiting for the first cursor: any event (the root id, a watch) would run the scan before it.
     let scan_at_start = excluded_changed && !waits_cursor && rules_start.is_none();
-    let (mut full, mut walk) = (scan_at_start, false);
-    // Why the next full scan runs (the first cause wins), written to the log as `full:<why>`.
-    // The start-up scan (also after Edit, which restarts the runner) is the one `excluded_changed` asks for.
-    let mut why: &'static str = "rescan";
+    let mut walk = false;
     // The first loop turn waits for an event: this one makes it run the scan.
     if scan_at_start {
         crate::debug::log(|| {
@@ -813,37 +801,63 @@ fn work<R: Remote + 'static>(
         });
         let _ = tx.send(Event::Full);
     }
-    // A run of paths (not a full scan) that carries out a change of the rules, and so may confirm the `excluded` key.
     let mut rules_run = false;
     if let Some((paths, dirs)) = rules_start {
         feed_paths.extend(paths);
         feed_dirs.extend(dirs);
         (walk, rules_run) = (true, true);
     }
-    let mut excluded_pending = excluded_changed;
-    let mut new_cursor: Option<String> = None;
-    // What failed in the runs so far (and in the last session): retried by itself, each failing run waits longer.
-    let mut retry = Retry::load(&engine.db);
+    let retry = Retry::load(&engine.db);
     // What failed before the restart still shows as failed (it also holds the "changed under its transfer" ones).
     files.seed_failed(retry.paths.iter().cloned());
-    // Files kept twice since the last alert, and when the alert is due (checked on every turn, so a steady trickle of
-    // events cannot hold it back for ever).
-    let mut conflicts: Vec<String> = Vec::new();
-    let mut alert_at = Instant::now();
-    // Set by a feed batch of many deletions: no run before it (unless a scan is due), see `Impact::mass_delete`.
-    let mut hold_until: Option<Instant> = None;
-    // What the feed said about folders (Drive/OneDrive: created, renamed or moved, deleted), saved with the cursor that
-    // moves past it, in the order it came.
-    let mut dir_adds: Vec<DirOp> = Vec::new();
+    let mut w = Worker {
+        acct,
+        rc,
+        root,
+        cancel,
+        files,
+        on_status,
+        stop,
+        engine,
+        folder_lock,
+        rules_text,
+        rules_bad: false,
+        excluded_key,
+        excluded_pending: excluded_changed,
+        has_feed,
+        waits_cursor,
+        watching_ok,
+        last_walk: None,
+        last_full_end: None,
+        root_id: None,
+        paused,
+        held,
+        resolution: None,
+        held_rerun: None,
+        pending: BTreeSet::new(),
+        feed_paths,
+        moves: Vec::new(),
+        feed_dirs,
+        rules_run,
+        full: scan_at_start,
+        walk,
+        why: "rescan",
+        new_cursor: None,
+        retry,
+        conflicts: Vec::new(),
+        alert_at: Instant::now(),
+        hold_until: None,
+        dir_adds: Vec::new(),
+    };
     loop {
-        if !conflicts.is_empty() && Instant::now() >= alert_at {
-            let all = std::mem::take(&mut conflicts);
+        if !w.conflicts.is_empty() && Instant::now() >= w.alert_at {
+            let all = std::mem::take(&mut w.conflicts);
             on_conflicts(all.len(), all[0].clone());
         }
         let wait = [
-            retry.wait(Instant::now()),
-            (!conflicts.is_empty()).then(|| alert_at.saturating_duration_since(Instant::now())),
-            hold_until.map(|t| t.saturating_duration_since(Instant::now())),
+            w.retry.wait(Instant::now()),
+            (!w.conflicts.is_empty()).then(|| w.alert_at.saturating_duration_since(Instant::now())),
+            w.hold_until.map(|t| t.saturating_duration_since(Instant::now())),
         ]
         .into_iter()
         .flatten()
@@ -855,7 +869,7 @@ fn work<R: Remote + 'static>(
         let mut events = match first {
             Ok(e) => vec![e],
             // The alert timer, not the retry one: nothing to scan, the top of the loop announces.
-            Err(RecvTimeoutError::Timeout) if !conflicts.is_empty() && Instant::now() >= alert_at => continue,
+            Err(RecvTimeoutError::Timeout) if !w.conflicts.is_empty() && Instant::now() >= w.alert_at => continue,
             Err(RecvTimeoutError::Timeout) => vec![Event::Retry],
             Err(RecvTimeoutError::Disconnected) => break,
         };
@@ -869,291 +883,397 @@ fn work<R: Remote + 'static>(
         }
         let mut released = false;
         for ev in events {
-            match ev {
-                Event::Local(p) => {
-                    // A synced file removed here: an editor or tool that removes and writes it again a few seconds
-                    // later (past the burst wait above) must not get its cloud copy deleted and sent again.
-                    if hold_until.is_none() && removes_synced(&root, &engine.db, &p) {
-                        hold_until = Some(Instant::now() + LOCAL_DELETE_HOLD);
-                    }
-                    pending.extend(p);
+            if w.on_event(ev, &mut released).is_break() {
+                return Ok(());
+            }
+        }
+        w.reload_rules();
+        if w.ready(released) {
+            w.run();
+        }
+    }
+    Ok(())
+}
+
+/// What a running worker knows between events. Built by `work`, which keeps the watcher and the feed's stop guard.
+struct Worker<R: Remote> {
+    acct: Account,
+    rc: Arc<Rclone>,
+    root: PathBuf,
+    cancel: Arc<AtomicBool>,
+    files: Arc<crate::filestate::FileStates>,
+    on_status: Arc<dyn Fn(Status) + Send + Sync>,
+    /// Tells the feed's poller to end.
+    stop: Arc<AtomicBool>,
+    // Before `folder_lock`: fields drop in this order, and the DB must close before another install may take over.
+    engine: Engine<R>,
+    folder_lock: Option<std::fs::File>,
+    rules_text: String,
+    rules_bad: bool,
+    excluded_key: String,
+    excluded_pending: bool,
+    has_feed: bool,
+    /// No saved cursor yet: the feed's first `Reset` is the start-up scan.
+    waits_cursor: bool,
+    watching_ok: bool,
+    last_walk: Option<Instant>,
+    /// When the last full scan ended (any cause), for `scan_due`.
+    last_full_end: Option<Instant>,
+    root_id: Option<String>,
+    paused: bool,
+    /// A stopped run waits here for the user, however long and across restarts: nothing runs until `resolution`.
+    held: Option<Held>,
+    resolution: Option<Decision>,
+    /// The paths and cloud folders of the stopped run, run again when it is answered. `None` (a full scan stopped,
+    /// a restart, or too much arrived meanwhile): the answer is a full scan.
+    held_rerun: Option<(Vec<String>, Vec<String>)>,
+    /// Paths from inotify; `feed_paths`: paths from the cloud's feed (see `Engine::paths_to_sync`).
+    pending: BTreeSet<String>,
+    feed_paths: BTreeSet<String>,
+    /// Renames the watcher saw, for the next run of paths only (`Engine.local_moves`).
+    moves: Vec<(String, String)>,
+    /// Cloud folders the feed reported without their contents (a new or moved Dropbox folder): listed alone.
+    feed_dirs: BTreeSet<String>,
+    /// A run of paths (not a full scan) that carries out a change of the rules, and so may confirm the `excluded` key.
+    rules_run: bool,
+    full: bool,
+    walk: bool,
+    /// Why the next full scan runs (the first cause wins), written to the log as `full:<why>`.
+    why: &'static str,
+    new_cursor: Option<String>,
+    /// What failed in the runs so far (and in the last session): retried by itself, each failing run waits longer.
+    retry: Retry,
+    /// Files kept twice since the last alert, and when the alert is due (checked on every turn, so a steady trickle of
+    /// events cannot hold it back for ever).
+    conflicts: Vec<String>,
+    alert_at: Instant,
+    /// Set by a feed batch of many deletions: no run before it (unless a scan is due), see `Impact::mass_delete`.
+    hold_until: Option<Instant>,
+    /// What the feed said about folders (Drive/OneDrive: created, renamed or moved, deleted), saved with the cursor
+    /// that moves past it, in the order it came.
+    dir_adds: Vec<DirOp>,
+}
+
+impl<R: Remote> Worker<R> {
+    /// Takes in one event. `released`: the next feed batch arrived, which ends a hold. Break = the worker must end.
+    fn on_event(&mut self, ev: Event, released: &mut bool) -> ControlFlow<()> {
+        match ev {
+            Event::Local(p) => {
+                // A synced file removed here: an editor or tool that removes and writes it again a few seconds
+                // later (past the burst wait in `work`) must not get its cloud copy deleted and sent again.
+                if self.hold_until.is_none() && removes_synced(&self.root, &self.engine.db, &p) {
+                    self.hold_until = Some(Instant::now() + LOCAL_DELETE_HOLD);
                 }
-                Event::Moved(from, to) => moves.push((from, to)),
-                Event::Remote(changes, cur) => {
-                    // The saved folder map plus what earlier batches said and is not yet saved.
-                    let mut dirs: std::collections::HashMap<String, String> =
-                        engine.db.dirs().unwrap_or_default().into_iter().collect();
-                    apply_dir_ops(&mut dirs, &dir_adds);
-                    // The echo of our own uploads, moves and deletes is not looked at: 25 files moved here came back
-                    // as 58 paths and a lookup for each. Dropbox says path, size and time; Drive and OneDrive say the
-                    // id, size, time and content hash, which must equal what the row kept. The cursor moves on as usual.
-                    let changes = {
-                        let before = changes.len();
-                        let (dropped, kept): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|c| {
-                            if kind == "dropbox" {
-                                engine.feed_echo(c)
-                            } else {
-                                engine.feed_echo_id(c, &dirs, root_id.as_deref())
-                            }
-                        });
-                        crate::debug::log(|| {
-                            format!("feed     {} change(s), {} were our own echo", before, dropped.len())
-                        });
-                        // A listing an unfinished scan kept must still hear of them (a delete we have no row for is
-                        // not an action, but the kept folder may hold the file).
-                        let touched: Vec<String> = dropped.into_iter().filter_map(|c| c.path).collect();
-                        if !touched.is_empty() {
-                            engine.remote.forget_listed(Some(&touched));
+                self.pending.extend(p);
+            }
+            Event::Moved(from, to) => self.moves.push((from, to)),
+            Event::Remote(changes, cur) => self.on_remote(changes, cur, released),
+            Event::Reset(cur) => {
+                self.engine.remote.forget_listed(None);
+                // The first cursor of a new account is the start-up scan, not a reset.
+                let cause = if std::mem::take(&mut self.waits_cursor) {
+                    "rescan"
+                } else {
+                    "reset"
+                };
+                mark(&mut self.full, &mut self.why, cause);
+                self.new_cursor = Some(cur);
+            }
+            Event::Root(id) => self.root_id = id,
+            Event::Walk => {
+                // inotify covers the tree, so the walk is only a safety net, with its own (longer) interval.
+                let covered = self.watching_ok && !WATCH_LIMIT_HIT.load(Ordering::Relaxed);
+                let minutes = if covered { &WALK_MINUTES } else { &WALK_FALLBACK_MINUTES };
+                if walk_due(self.last_walk.map(|t| t.elapsed()), minutes.load(Ordering::Relaxed)) {
+                    self.walk = true;
+                    self.last_walk = Some(Instant::now());
+                }
+            }
+            Event::Full => mark(&mut self.full, &mut self.why, "rescan"),
+            Event::Retry => {}
+            Event::Recovered => self.walk = true,
+            Event::Tick => {
+                if scan_due(self.last_full_end.map(|t| t.elapsed())) {
+                    mark(&mut self.full, &mut self.why, "tick");
+                }
+            }
+            Event::SyncNow => {
+                // The user asked for the truth: nothing kept from an earlier try.
+                self.engine.remote.forget_listed(None);
+                mark(&mut self.full, &mut self.why, "now");
+            }
+            Event::Resolve(d) => {
+                // Only a held account has anything to resolve, and a mirror cannot put files back in the cloud.
+                if self.held.is_some() && !(d == Decision::Restore && self.acct.download_only) {
+                    // A second click before the run only changes the decision: what to run is already queued.
+                    if self.resolution.replace(d).is_some() {
+                        return ControlFlow::Continue(());
+                    }
+                    // The answer does not wait out a hold of deletions: it is about them.
+                    self.hold_until = None;
+                    match self.held_rerun.take() {
+                        // With the feed's: never dropped as an echo of our own write.
+                        Some((paths, dirs)) if self.held.as_ref().is_some_and(|h| !h.all.is_empty()) => {
+                            self.feed_paths.extend(paths);
+                            self.feed_dirs.extend(dirs);
                         }
-                        kept
-                    };
-                    let db = &engine.db;
-                    let mut i = delta::impact(&changes, &dirs, root_id.as_deref(), |id| {
-                        db.path_of_id(id).ok().flatten()
-                    });
-                    if kind == "dropbox" {
-                        respell_dropbox(db, &mut i.paths);
-                        respell_dropbox(db, &mut i.dirs);
-                    }
-                    // A new file or folder whose name rclone spells differently: the path built from the feed's raw
-                    // name would find nothing, so only a full listing can bring it. Likewise a known folder renamed or
-                    // moved to such a name.
-                    let respelled = changes.iter().any(|c| {
-                        c.path.is_none()
-                            && !c.removed
-                            && delta::rclone_encodes(&kind, &c.name)
-                            && ((!dirs.contains_key(&c.id) && db.path_of_id(&c.id).ok().flatten().is_none())
-                                || (c.is_dir
-                                    && i.dir_moves
-                                        .iter()
-                                        .any(|(_, new)| new.rsplit('/').next() == Some(&c.name))))
-                    });
-                    if i.full_scan || respelled {
-                        mark(&mut full, &mut why, "feed");
-                    } else {
-                        // The folder map follows the feed: created, renamed or moved, deleted. (A full scan replaces
-                        // the whole map, so nothing is kept for it.)
-                        dir_adds.extend(i.new_dirs.iter().map(|(id, p)| DirOp::Add(id.clone(), p.clone())));
-                        dir_adds.extend(i.dir_moves.iter().map(|(o, n)| DirOp::Move(o.clone(), n.clone())));
-                        dir_adds.extend(i.dir_gone.iter().map(|p| DirOp::Drop(p.clone())));
-                    }
-                    // A big batch of deletions waits one poll for the new name of a folder renamed in the cloud; the
-                    // next batch (any) ends the wait, and the guard still judges what is left.
-                    if hold_until.is_some() {
-                        released = true;
-                    } else if i.mass_delete {
-                        hold_until = Some(Instant::now() + MASS_DELETE_HOLD);
-                    }
-                    // Folders an unfinished listing kept may be out of date now. Only Dropbox reports paths; the
-                    // others report ids, so they drop everything.
-                    engine
-                        .remote
-                        .forget_listed(feed_touched(kind == "dropbox", &i.paths, &i.dirs).as_deref());
-                    feed_paths.extend(i.paths);
-                    feed_dirs.extend(i.dirs);
-                    new_cursor = Some(cur);
-                }
-                Event::Reset(cur) => {
-                    engine.remote.forget_listed(None);
-                    // The first cursor of a new account is the start-up scan, not a reset.
-                    mark(
-                        &mut full,
-                        &mut why,
-                        if std::mem::take(&mut waits_cursor) {
-                            "rescan"
-                        } else {
-                            "reset"
-                        },
-                    );
-                    new_cursor = Some(cur);
-                }
-                Event::Root(id) => root_id = id,
-                Event::Walk => {
-                    // inotify covers the tree, so the walk is only a safety net, with its own (longer) interval.
-                    let covered = watching_ok && !WATCH_LIMIT_HIT.load(Ordering::Relaxed);
-                    let minutes = if covered { &WALK_MINUTES } else { &WALK_FALLBACK_MINUTES };
-                    if walk_due(last_walk.map(|t| t.elapsed()), minutes.load(Ordering::Relaxed)) {
-                        walk = true;
-                        last_walk = Some(Instant::now());
-                    }
-                }
-                Event::Full => mark(&mut full, &mut why, "rescan"),
-                Event::Retry => {}
-                Event::Recovered => walk = true,
-                Event::Tick => {
-                    if scan_due(last_full_end.map(|t| t.elapsed())) {
-                        mark(&mut full, &mut why, "tick");
-                    }
-                }
-                Event::SyncNow => {
-                    // The user asked for the truth: nothing kept from an earlier try.
-                    engine.remote.forget_listed(None);
-                    mark(&mut full, &mut why, "now");
-                }
-                Event::Resolve(d) => {
-                    // Only a held account has anything to resolve, and a mirror cannot put files back in the cloud.
-                    if held.is_some() && !(d == Decision::Restore && acct.download_only) {
-                        resolution = Some(d);
-                        mark(
-                            &mut full,
-                            &mut why,
-                            if d == Decision::Restore { "restore" } else { "delete" },
-                        );
-                    }
-                }
-                Event::Pause(p) => {
-                    paused = p;
-                    // No run is going (events are read between runs): a paused account lets another install have the
-                    // folder, and Resume must win it back before anything runs.
-                    if p {
-                        folder_lock = None;
-                    } else if folder_lock.is_none() {
-                        match claim_folder(&root, &engine.db) {
-                            Ok(l) => folder_lock = Some(l),
-                            Err(e) => {
-                                paused = true;
-                                on_status(Status::Error(e));
-                                continue;
-                            }
+                        _ => {
+                            let cause = if d == Decision::Restore { "restore" } else { "delete" };
+                            mark(&mut self.full, &mut self.why, cause);
                         }
-                    }
-                    // Only here, never before a run: a Pause pressed just as a run starts must still end it.
-                    if !p {
-                        cancel.store(false, Ordering::Relaxed);
-                    }
-                    on_status(match (&held, p) {
-                        (_, true) => Status::Paused,
-                        (Some(h), false) => h.status(),
-                        (None, false) => syncing(),
-                    });
-                    // What happened meanwhile is already queued: the feed's paths, inotify's, a due retry. A walk (local
-                    // only, no cloud call) covers an inotify queue that overflowed. A run Pause cut short set `full`.
-                    walk |= !p;
-                }
-                Event::Stop => {
-                    stop.store(true, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Event::Warn(w) => {
-                    engine.db.log("error", "", None, &w);
-                    // The stopped card carries the buttons the user needs: a warning must not replace it.
-                    if held.is_none() {
-                        on_status(Status::Error(w));
                     }
                 }
             }
+            Event::Pause(p) => self.on_pause(p),
+            Event::Stop => {
+                self.stop.store(true, Ordering::Relaxed);
+                return ControlFlow::Break(());
+            }
+            Event::Warn(w) => {
+                self.engine.db.log("error", "", None, &w);
+                // The stopped card carries the buttons the user needs: a warning must not replace it.
+                if self.held.is_none() {
+                    (self.on_status)(Status::Error(w));
+                }
+            }
         }
-        // Edited here or arrived from the cloud: either way the file on disk is the truth.
+        ControlFlow::Continue(())
+    }
+
+    /// One batch of the cloud's feed.
+    fn on_remote(&mut self, changes: Vec<Change>, cur: String, released: &mut bool) {
+        let dropbox = self.acct.kind == "dropbox";
+        // The saved folder map plus what earlier batches said and is not yet saved.
+        let mut dirs: std::collections::HashMap<String, String> =
+            self.engine.db.dirs().unwrap_or_default().into_iter().collect();
+        apply_dir_ops(&mut dirs, &self.dir_adds);
+        // The echo of our own uploads, moves and deletes is not looked at: 25 files moved here came back
+        // as 58 paths and a lookup for each. Dropbox says path, size and time; Drive and OneDrive say the
+        // id, size, time and content hash, which must equal what the row kept. The cursor moves on as usual.
+        let changes = {
+            let before = changes.len();
+            let (dropped, kept): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|c| {
+                if dropbox {
+                    self.engine.feed_echo(c)
+                } else {
+                    self.engine.feed_echo_id(c, &dirs, self.root_id.as_deref())
+                }
+            });
+            crate::debug::log(|| format!("feed     {} change(s), {} were our own echo", before, dropped.len()));
+            // A listing an unfinished scan kept must still hear of them (a delete we have no row for is
+            // not an action, but the kept folder may hold the file).
+            let touched: Vec<String> = dropped.into_iter().filter_map(|c| c.path).collect();
+            if !touched.is_empty() {
+                self.engine.remote.forget_listed(Some(&touched));
+            }
+            kept
+        };
+        let db = &self.engine.db;
+        let mut i = delta::impact(&changes, &dirs, self.root_id.as_deref(), |id| {
+            db.path_of_id(id).ok().flatten()
+        });
+        if dropbox {
+            respell_dropbox(db, &mut i.paths);
+            respell_dropbox(db, &mut i.dirs);
+        }
+        // A new file or folder whose name rclone spells differently: the path built from the feed's raw
+        // name would find nothing, so only a full listing can bring it. Likewise a known folder renamed or
+        // moved to such a name.
+        let respelled = changes.iter().any(|c| {
+            c.path.is_none()
+                && !c.removed
+                && delta::rclone_encodes(&self.acct.kind, &c.name)
+                && ((!dirs.contains_key(&c.id) && db.path_of_id(&c.id).ok().flatten().is_none())
+                    || (c.is_dir
+                        && i.dir_moves
+                            .iter()
+                            .any(|(_, new)| new.rsplit('/').next() == Some(&c.name))))
+        });
+        if i.full_scan || respelled {
+            mark(&mut self.full, &mut self.why, "feed");
+        } else {
+            // The folder map follows the feed: created, renamed or moved, deleted. (A full scan replaces
+            // the whole map, so nothing is kept for it.)
+            self.dir_adds
+                .extend(i.new_dirs.iter().map(|(id, p)| DirOp::Add(id.clone(), p.clone())));
+            self.dir_adds
+                .extend(i.dir_moves.iter().map(|(o, n)| DirOp::Move(o.clone(), n.clone())));
+            self.dir_adds.extend(i.dir_gone.iter().map(|p| DirOp::Drop(p.clone())));
+        }
+        // A big batch of deletions waits one poll for the new name of a folder renamed in the cloud; the
+        // next batch (any) ends the wait, and the guard still judges what is left.
+        if self.hold_until.is_some() {
+            *released = true;
+        } else if i.mass_delete {
+            self.hold_until = Some(Instant::now() + MASS_DELETE_HOLD);
+        }
+        // Folders an unfinished listing kept may be out of date now. Only Dropbox reports paths; the
+        // others report ids, so they drop everything.
+        self.engine
+            .remote
+            .forget_listed(feed_touched(dropbox, &i.paths, &i.dirs).as_deref());
+        self.feed_paths.extend(i.paths);
+        self.feed_dirs.extend(i.dirs);
+        self.new_cursor = Some(cur);
+    }
+
+    fn on_pause(&mut self, p: bool) {
+        self.paused = p;
+        // No run is going (events are read between runs): a paused account lets another install have the
+        // folder, and Resume must win it back before anything runs.
+        if p {
+            self.folder_lock = None;
+        } else if self.folder_lock.is_none() {
+            match claim_folder(&self.root, &self.engine.db) {
+                Ok(l) => self.folder_lock = Some(l),
+                Err(e) => {
+                    self.paused = true;
+                    (self.on_status)(Status::Error(e));
+                    return;
+                }
+            }
+        }
+        // Only here, never before a run: a Pause pressed just as a run starts must still end it.
+        if !p {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
+        (self.on_status)(match (&self.held, p) {
+            (_, true) => Status::Paused,
+            (Some(h), false) => h.status(),
+            (None, false) => syncing(),
+        });
+        // What happened meanwhile is already queued: the feed's paths, inotify's, a due retry. A walk (local
+        // only, no cloud call) covers an inotify queue that overflowed. A run Pause cut short set `full`.
+        self.walk |= !p;
+    }
+
+    /// Edited here or arrived from the cloud: either way the rules file on disk is the truth.
+    fn reload_rules(&mut self) {
         // A missing file means no rules, but a failed read (editor mid-save, permissions, UTF-16) keeps the old ones
         // and runs nothing until it reads again: empty rules would upload every file they hide.
-        let now = match read_rules(&root) {
+        let now = match read_rules(&self.root) {
             Ok(t) => {
                 // Readable again, maybe with the same text: nothing else would start a run to clear the error card.
-                walk |= rules_bad;
-                rules_bad = false;
+                self.walk |= self.rules_bad;
+                self.rules_bad = false;
                 t
             }
             Err(e) => {
-                if !rules_bad {
+                if !self.rules_bad {
                     let e = format!("{e} (rules not applied, nothing is synced until it can be read)");
-                    engine.db.log("error", RULES, None, &e);
-                    on_status(Status::Error(e));
-                    rules_bad = true;
+                    self.engine.db.log("error", RULES, None, &e);
+                    (self.on_status)(Status::Error(e));
+                    self.rules_bad = true;
                 }
-                rules_text.clone()
+                self.rules_text.clone()
             }
         };
-        if now != rules_text {
-            let old = std::mem::replace(&mut engine.ignore, Rules::parse(&now));
-            excluded_key = format!("{}\n\0\n{now}", acct.excluded.join("\n"));
-            rules_text = now;
+        if now != self.rules_text {
+            let old = std::mem::replace(&mut self.engine.ignore, Rules::parse(&now));
+            self.excluded_key = format!("{}\n\0\n{now}", self.acct.excluded.join("\n"));
+            self.rules_text = now;
             // What the change can show or hide is looked at by path; only a change that cannot be said that way (and a
             // provider without a feed, which scans every few minutes anyway) is a scan of everything.
-            match has_feed
-                .then(|| rules_delta(&old, &engine.ignore, &engine.db))
+            match self
+                .has_feed
+                .then(|| rules_delta(&old, &self.engine.ignore, &self.engine.db))
                 .flatten()
             {
                 Some((paths, dirs)) => {
-                    feed_paths.extend(paths);
-                    feed_dirs.extend(dirs);
-                    (walk, rules_run) = (true, true);
+                    self.feed_paths.extend(paths);
+                    self.feed_dirs.extend(dirs);
+                    (self.walk, self.rules_run) = (true, true);
                 }
-                None => mark(&mut full, &mut why, "rules"),
+                None => mark(&mut self.full, &mut self.why, "rules"),
             }
-            excluded_pending = true;
+            self.excluded_pending = true;
         }
+    }
+
+    /// Takes in a due retry, then says whether a run may start now and has something to do.
+    fn ready(&mut self, released: bool) -> bool {
         // Taken here, not in the run: a paused or held account must not spin on a retry that is already due (the full
         // scan flag and the queued paths stay until it can run). The paths join the feed's: never dropped as an echo of
         // our own write, which a failed cloud change (the local copy untouched) would be.
         take_retry(
-            &mut retry,
+            &mut self.retry,
             Instant::now(),
-            (&mut full, &mut why),
-            &mut feed_paths,
-            &mut feed_dirs,
+            (&mut self.full, &mut self.why),
+            &mut self.feed_paths,
+            &mut self.feed_dirs,
         );
-        if hold_over(hold_until, released, full, Instant::now()) {
-            hold_until = None;
-        } else {
-            continue;
+        if !hold_over(self.hold_until, released, self.full, Instant::now()) {
+            return false;
         }
-        if paused || rules_bad {
-            continue;
+        self.hold_until = None;
+        if self.paused || self.rules_bad {
+            return false;
         }
-        // Held: no walk, no scan, no feed paths, so no "up to date" and no saved cursor for a change nobody
-        // approved. Everything that arrives meanwhile is read again by the full scan after the decision.
-        if held.is_some() && resolution.is_none() {
-            pending.clear();
-            moves.clear();
-            feed_paths.clear();
-            feed_dirs.clear();
-            // The paths of a change of the rules are dropped with the rest: the scan after the decision does it all.
-            if std::mem::take(&mut rules_run) {
-                mark(&mut full, &mut why, "rules");
+        // Held: no run, so no "up to date" and no saved cursor for a change nobody approved. What arrives meanwhile
+        // stays queued for the run after the decision.
+        if self.held.is_some() && self.resolution.is_none() {
+            if drop_overflow(
+                &mut self.pending,
+                &mut self.feed_paths,
+                &mut self.feed_dirs,
+                &mut self.moves,
+            ) {
+                self.held_rerun = None;
             }
-            continue;
+            // A change of the rules is not left to its paths: the scan after the decision does it all.
+            if std::mem::take(&mut self.rules_run) {
+                mark(&mut self.full, &mut self.why, "rules");
+                self.held_rerun = None;
+            }
+            return false;
         }
-        if !run_wanted(full, walk, &pending, &feed_paths, &feed_dirs) {
-            continue;
-        }
-        // The count the card showed caps what "Delete them" may delete; a bigger plan stops again.
-        let confirmed = resolution.filter(|d| *d == Decision::Delete).and(held.as_ref());
-        engine.confirmed_deletes = confirmed.map(|h| h.deletes);
-        engine.confirmed_paths = confirmed
+        run_wanted(self.full, self.walk, &self.pending, &self.feed_paths, &self.feed_dirs)
+    }
+
+    /// One run of the engine (a full scan, or the queued paths) and everything that follows from it.
+    fn run(&mut self) {
+        // "Delete them" covers the paths of the card; deletes found since are judged by the guard like any others.
+        let confirmed = self
+            .resolution
+            .filter(|d| *d == Decision::Delete)
+            .and(self.held.as_ref());
+        self.engine.confirmed_deletes = confirmed.map(|h| h.deletes);
+        self.engine.confirmed_paths = confirmed
             .filter(|h| !h.all.is_empty())
             .map(|h| h.all.iter().cloned().collect());
-        engine.restore = resolution == Some(Decision::Restore);
-        engine.local_moves = std::mem::take(&mut moves);
-        let progress = engine.progress.clone();
+        self.engine.restore = self.resolution == Some(Decision::Restore);
+        self.engine.local_moves = std::mem::take(&mut self.moves);
+        let progress = self.engine.progress.clone();
         let over = AtomicBool::new(false);
         let began = Instant::now();
         // Why a full scan ran, for the log: the event that asked for one, or what a run of paths escalated for.
-        let mut cause = if full { why } else { "moves" };
+        let mut cause = if self.full { self.why } else { "moves" };
         // The report, the paths and cloud folders the run looked at (none for a full scan) and whether it compared
         // everything.
         let (report, ran, ran_dirs, did_full) = std::thread::scope(|s| {
-            s.spawn(|| ticker(&rc, &acct.id, &progress, &*on_status, &over));
+            s.spawn(|| ticker(&self.rc, &self.acct.id, &progress, &*self.on_status, &over));
             // Raised when this closure ends, however it ends: `scope` joins the ticker before it lets a panic out.
             let _end = EndRun(&over);
-            if full {
+            if self.full {
+                let why = self.why;
                 crate::debug::log(|| format!("scan     full scan, cause: {why}"));
-                log_scan_start(&engine.db, why);
-                on_status(syncing());
-                (engine.full_scan(), Vec::new(), Vec::new(), true)
+                log_scan_start(&self.engine.db, why);
+                (self.on_status)(syncing());
+                (self.engine.full_scan(), Vec::new(), Vec::new(), true)
             } else {
-                let paths = engine.paths_to_sync(
-                    std::mem::take(&mut pending).into_iter().collect(),
-                    std::mem::take(&mut feed_paths).into_iter().collect(),
-                    walk,
+                let paths = self.engine.paths_to_sync(
+                    std::mem::take(&mut self.pending).into_iter().collect(),
+                    std::mem::take(&mut self.feed_paths).into_iter().collect(),
+                    self.walk,
                 );
-                let dirs: Vec<String> = std::mem::take(&mut feed_dirs).into_iter().collect();
+                let dirs: Vec<String> = std::mem::take(&mut self.feed_dirs).into_iter().collect();
                 // Folders alone are a run too: their listing is what it is for.
                 if paths.is_empty() && dirs.is_empty() {
                     // The 2-minute walk that finds nothing must not flash "Syncing".
                     (Report::default(), paths, dirs, false)
                 } else {
-                    on_status(syncing());
-                    let r = engine.sync_paths_in(&paths, &dirs);
+                    (self.on_status)(syncing());
+                    let r = self.engine.sync_paths_in(&paths, &dirs);
                     // A stop here may be a folder renamed in the cloud whose new name did not arrive within the hold
                     // (`MASS_DELETE_HOLD`): only a full scan, which pairs them, can see that.
                     if r.aborted_local_deletes || r.wants_full {
@@ -1161,36 +1281,49 @@ fn work<R: Remote + 'static>(
                         crate::debug::log(|| {
                             format!("scan     full scan, cause: {cause} (a run of paths could not finish)")
                         });
-                        log_scan_start(&engine.db, cause);
-                        (engine.full_scan(), paths, dirs, true)
+                        log_scan_start(&self.engine.db, cause);
+                        (self.engine.full_scan(), paths, dirs, true)
                     } else {
                         (r, paths, dirs, false)
                     }
                 }
             }
         });
+        self.after_run(report, ran, ran_dirs, did_full, began, cause);
+    }
+
+    /// Logs the run, keeps what it left to do, and confirms what it may.
+    fn after_run(
+        &mut self,
+        report: Report,
+        ran: Vec<String>,
+        ran_dirs: Vec<String>,
+        did_full: bool,
+        began: Instant,
+        cause: &str,
+    ) {
         // Our own uploads, deletes and moves in a run of some paths are not in what an unfinished listing kept, and
         // the feed's echo of them may come later than the next scan: forgotten here, never left to the feed.
         // Only the folders around what it looked at: a busy machine runs paths every few minutes, and dropping
         // everything each time would leave nothing for a retry to resume.
         if run_changes_cloud(did_full, &ran, &ran_dirs) {
             let touched: Vec<String> = ran.iter().chain(&ran_dirs).cloned().collect();
-            engine.remote.forget_listed(Some(&touched));
+            self.engine.remote.forget_listed(Some(&touched));
         }
-        engine.local_moves.clear();
-        pending.clear();
-        feed_paths.clear();
-        feed_dirs.clear();
-        conflicts.extend(report.conflicts.iter().cloned());
+        self.engine.local_moves.clear();
+        self.pending.clear();
+        self.feed_paths.clear();
+        self.feed_dirs.clear();
+        self.conflicts.extend(report.conflicts.iter().cloned());
         // Any run while an alert waits (more files arriving) pushes it back: one alert for the whole burst.
-        if !conflicts.is_empty() {
-            alert_at = Instant::now() + CONFLICT_QUIET;
+        if !self.conflicts.is_empty() {
+            self.alert_at = Instant::now() + CONFLICT_QUIET;
         }
         // A run that did nothing (the 2-minute walk) leaves no trace, or it would flood the log. The `scan` row holds
         // values only (path = mode, size = milliseconds, msg = "transfers problems"); the dialog words it.
         // A full scan is always logged with its cause, except the quiet 5-minute tick of providers without a feed.
         if report.transferred > 0 || !report.errors.is_empty() || (did_full && cause != "tick") {
-            engine.db.log(
+            self.engine.db.log(
                 "scan",
                 &if did_full {
                     format!("full:{cause}")
@@ -1201,34 +1334,38 @@ fn work<R: Remote + 'static>(
                 &format!("{} {}", report.transferred, report.errors.len()),
             );
         }
-        engine.db.trim_log();
+        self.engine.db.trim_log();
         // Cut short by Pause or Stop: the event that did it is next in the queue. Nothing is confirmed (no cursor, no
         // "up to date", no decision carried out). A full scan is read again in full when the account goes on; a run of
         // some paths only needs those paths again, not a listing of the whole cloud.
         if report.cancelled {
             let (again_full, again) = after_cancel(did_full, ran);
+            // `full` is still as the run found it (events are only read between runs).
             if again_full {
-                mark(&mut full, &mut why, "resume");
+                mark(&mut self.full, &mut self.why, "resume");
             }
             if !again_full {
-                feed_paths.extend(again);
-                feed_dirs.extend(ran_dirs);
+                self.feed_paths.extend(again);
+                self.feed_dirs.extend(ran_dirs);
             }
-            walk = false;
+            self.walk = false;
+            let engine = &mut self.engine;
             (engine.confirmed_deletes, engine.confirmed_paths, engine.restore) = (None, None, false);
-            continue;
+            return;
         }
         // Only a whole scan with nothing global wrong counts: after a stop, a cut or a failed listing the next start
         // must scan again. A file that failed does not hold it back: it is retried by its path.
-        if (full || rules_run) && excluded_pending && settled(&report) {
-            let _ = engine.db.set_meta("excluded", &excluded_key);
-            excluded_pending = false;
+        if (self.full || self.rules_run) && self.excluded_pending && settled(&report) {
+            let _ = self.engine.db.set_meta("excluded", &self.excluded_key);
+            self.excluded_pending = false;
         }
-        rules_run = false;
-        (full, walk) = (false, false);
+        // A stopped run of the rules confirms its key only as a whole, so it is answered by a full scan.
+        let rerunnable = !did_full && !std::mem::take(&mut self.rules_run);
+        (self.full, self.walk) = (false, false);
         if did_full {
-            last_full_end = Some(Instant::now());
+            self.last_full_end = Some(Instant::now());
         }
+        let engine = &mut self.engine;
         (engine.confirmed_deletes, engine.confirmed_paths, engine.restore) = (None, None, false);
         if let Some((deletes, known, paths)) = &report.aborted {
             // Written before the status goes out, so a quit right after the card shows it still finds it.
@@ -1238,35 +1375,41 @@ fn work<R: Remote + 'static>(
                 paths: paths.clone(),
                 all: report.aborted_paths.clone(),
             };
-            h.save(&engine.db);
-            (held, resolution) = (Some(h), None);
-        } else if did_full && clean(&report) && resolution.take().is_some() {
-            // The decision was carried out, by a whole comparison (a run of some paths proves nothing about the rest).
-            let _ = engine.db.del_meta("held");
-            held = None;
+            h.save(&self.engine.db);
+            (self.held, self.resolution) = (Some(h), None);
+            self.held_rerun = rerunnable.then(|| (ran.clone(), ran_dirs.clone()));
+        } else if self.resolution.is_some_and(|d| carried_out(d, &report)) {
+            self.resolution = None;
+            let _ = self.engine.db.del_meta("held");
+            self.held = None;
         }
         if report.aborted.is_none() {
-            retry.dirs_ran(&ran_dirs);
-            // A stopped run's decision is not carried out by the paths that failed in it: only a clean full scan
-            // does that, so with one pending the retry is a full scan.
-            retry.finish_run(&report, &ran, did_full, resolution.is_some(), Instant::now());
+            self.retry.dirs_ran(&ran_dirs);
+            // A decision still pending (see `carried_out`) is not carried out by the paths that failed in it: its
+            // retry is a full scan.
+            let pending_decision = self.resolution.is_some();
+            self.retry
+                .finish_run(&report, &ran, did_full, pending_decision, Instant::now());
             // Like `Retry::record`: a whole comparison that worked says what failed; otherwise only the paths it ran.
-            files.finish(&report.failed, &ran, did_full && !report.has_global_failure());
+            self.files
+                .finish(&report.failed, &ran, did_full && !report.has_global_failure());
             if did_full {
-                retry.cool_down(began.elapsed(), Instant::now());
+                self.retry.cool_down(began.elapsed(), Instant::now());
             }
         }
         // A full scan replaced the folder map with the cloud's own listing, which includes these.
         if did_full && settled(&report) {
-            dir_adds.clear();
+            self.dir_adds.clear();
         }
-        if retry.persist_with(&engine.db, &report, new_cursor.as_deref(), &dir_adds) {
-            (new_cursor, dir_adds) = (None, Vec::new());
+        if self
+            .retry
+            .persist_with(&self.engine.db, &report, self.new_cursor.as_deref(), &self.dir_adds)
+        {
+            (self.new_cursor, self.dir_adds) = (None, Vec::new());
         }
-        on_status(summary(&report));
+        (self.on_status)(summary(&report));
         give_back_memory();
     }
-    Ok(())
 }
 
 /// glibc keeps the pages a scan freed, so the process stayed at its peak (58 -> 107 MB over a session).
@@ -1433,7 +1576,34 @@ fn run_wanted(
     full || walk || !pending.is_empty() || !feed_paths.is_empty() || !feed_dirs.is_empty()
 }
 
-/// What a cut-short run leaves to do: `(scan everything, paths to look at again)`. A cut-off full scan starts over; a
+/// What queued up on a held account is bounded: past `RETRY_PATHS_MAX` it is dropped (true) for a full scan.
+fn drop_overflow(
+    pending: &mut BTreeSet<String>,
+    feed_paths: &mut BTreeSet<String>,
+    feed_dirs: &mut BTreeSet<String>,
+    moves: &mut Vec<(String, String)>,
+) -> bool {
+    let over = pending.len() + feed_paths.len() + feed_dirs.len() + moves.len() > RETRY_PATHS_MAX;
+    if over {
+        pending.clear();
+        feed_paths.clear();
+        feed_dirs.clear();
+        moves.clear();
+    }
+    over
+}
+
+/// True when a run that was not stopped or cut short has carried out the held decision. "Delete them" survives a file
+/// that failed: its retry is an ordinary delete, which the guard judges. "Restore" does not: without the decision a
+/// file still missing reads as deleted, and the retry would delete the very copy to restore from.
+fn carried_out(d: Decision, r: &Report) -> bool {
+    match d {
+        Decision::Delete => !r.has_global_failure() && r.aborted.is_none() && !r.cancelled,
+        Decision::Restore => clean(r) && r.later.is_empty(),
+    }
+}
+
+/// What a cut-short run leaves to do:`(scan everything, paths to look at again)`. A cut-off full scan starts over; a
 /// run of some paths only needs those paths again, not a listing of the whole cloud.
 fn after_cancel(did_full: bool, ran: Vec<String>) -> (bool, Vec<String>) {
     if did_full { (true, Vec::new()) } else { (false, ran) }
@@ -1961,6 +2131,28 @@ mod tests {
         }
         r.record(&rep, &[], false, t0);
         assert!(r.full && r.paths.is_empty());
+    }
+
+    #[test]
+    fn one_failed_file_ends_a_delete_decision_but_not_a_restore() {
+        let r = failed(&["a"]);
+        assert!(carried_out(Decision::Delete, &r) && !carried_out(Decision::Restore, &r));
+        for d in [Decision::Delete, Decision::Restore] {
+            assert!(carried_out(d, &Report::default()) && !carried_out(d, &global()));
+        }
+    }
+
+    #[test]
+    fn what_queues_on_a_held_account_is_kept_until_it_is_too_much() {
+        let (mut a, mut b, mut c, mut m) = (
+            BTreeSet::from(["x".to_string()]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            vec![],
+        );
+        assert!(!drop_overflow(&mut a, &mut b, &mut c, &mut m) && a.len() == 1);
+        b.extend((0..RETRY_PATHS_MAX).map(|i| i.to_string()));
+        assert!(drop_overflow(&mut a, &mut b, &mut c, &mut m) && a.is_empty() && b.is_empty());
     }
 
     #[test]

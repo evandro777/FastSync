@@ -11,6 +11,9 @@ export global Tr {
     public pure function tray-resume() -> string { return @tr("Resume syncing"); }
     public pure function tray-quit() -> string { return @tr("Quit"); }
     public pure function pick-folder-title() -> string { return @tr("Choose the local folder"); }
+    public pure function pick-mount-title() -> string { return @tr("Choose the mount folder"); }
+    public pure function error-mount-relative() -> string { return @tr("Type the full path of the mount folder, for example /home/you/Cloud, or leave it empty."); }
+    public pure function error-mount-dir() -> string { return @tr("The mount folder must be outside every synced folder and other mount folders."); }
     public pure function tray-idle() -> string { return @tr("Everything is up to date"); }
     public pure function tray-syncing() -> string { return @tr("Syncing…"); }
     public pure function tray-paused() -> string { return @tr("Paused"); }
@@ -32,6 +35,19 @@ export global Tr {
     public pure function error-login(why: string) -> string { return @tr("Login failed: {}", why); }
     public pure function error-nested() -> string { return @tr("Choose a folder that is neither inside nor around this account's current folder."); }
     public pure function error-folders(why: string) -> string { return @tr("Could not list the folders: {}", why); }
+    // "Browse cloud" (the mounted cloud folder).
+    public pure function notify-mount-failed-title() -> string { return @tr("Could not open the cloud folder"); }
+    public pure function notify-mount-inside(folder: string) -> string { return @tr("The folder {} is inside a synced folder, or holds one.", folder); }
+    public pure function notify-uploading-title() -> string { return @tr("Finishing uploads to the cloud…"); }
+    public pure function notify-uploading() -> string { return @tr("FastSync closes when they are done. Choose Quit again to close now."); }
+    public pure function notify-remove-busy-title() -> string { return @tr("The account was not removed"); }
+    public pure function notify-remove-busy() -> string { return @tr("Its cloud folder is still uploading or open. Close what uses it and try again."); }
+    public pure function notify-unsent-title() -> string { return @tr("Some files never reached the cloud"); }
+    public pure function notify-unsent(folder: string) -> string { return @tr("They are kept in {}.", folder); }
+    public pure function notify-upload-failed-title() -> string { return @tr("A file could not be uploaded"); }
+    public pure function notify-upload-failed(file: string, provider: string) -> string { return @tr("{} is not in {} yet. FastSync keeps trying.", file, provider); }
+    public pure function notify-unmount-busy-title() -> string { return @tr("The cloud folder is still in use"); }
+    public pure function error-mount-folder(folder: string) -> string { return @tr("“Browse cloud” uses {}. Choose another folder.", folder); }
     public pure function error-share-outside() -> string { return @tr("This file is not in a synced folder of FastSync, so it has no cloud copy to share."); }
     public pure function error-share-unsynced() -> string { return @tr("This file is not in the cloud yet. Wait for the sync to finish and try again."); }
     public pure function error-share(why: string) -> string { return @tr("Could not create the link: {}", why); }
@@ -92,6 +108,15 @@ export struct AccountRow {
     deletes: int,
     known: int,
     download-only: bool,
+    // Never synced: `folder` is where "Browse cloud" mounts it, and `state` is not shown.
+    online-only: bool,
+    // Its cloud folder ("Browse cloud") is mounted right now.
+    mounted: bool,
+    // The mounted folder: files saved there and not in the cloud yet, and one whose upload keeps failing ("" = none)
+    // with how often it was tried.
+    uploads: int,
+    upload-failed: string,
+    upload-tries: int,
     // For state 1 once a run has a plan: `transfer` 0 none, 1 upload, 2 download, 3 removal, 7 move (4 to 6 are the phases); `file` is the name
     // being handled, `done` of `total` files are finished and `speed` reads like "2.4 MB/s" ("" = unknown).
     // Before the plan: 4 listing the cloud (`done` of `total` folders), 5 reading the local folder, 6 comparing
@@ -204,6 +229,8 @@ component SettingsDialog inherits Dialog {
     in-out property <int> language-index;
     // Status badge on the account folders in the file manager (settings.file_emblems).
     in-out property <bool> file-emblems;
+    // Offers the little-tested services and the cloud mounts (settings.experimental).
+    in-out property <bool> experimental;
     // Whether the session starts FastSync (an autostart entry on disk, not a setting).
     in-out property <bool> autostart;
     // Trash age and the two check intervals stay folded away until asked for.
@@ -266,6 +293,17 @@ component SettingsDialog inherits Dialog {
                 }
                 HintText {
                     text: @tr("Shows the sync status on the folder's icon in the file manager.");
+                    avail: root.text-avail;
+                }
+            }
+            VerticalLayout {
+                spacing: Family.gap-s;
+                PrefRow {
+                    label: @tr("Experimental features");
+                    CheckBox { checked <=> root.experimental; }
+                }
+                HintText {
+                    text: @tr("Adds Google Drive, OneDrive, MEGA, Online only and Browse cloud. They are little tested and may change or be removed.");
                     avail: root.text-avail;
                 }
             }
@@ -390,6 +428,7 @@ component About inherits Dialog {
 component RemoveDialog inherits Dialog {
     in property <string> name;
     in property <string> folder;
+    in property <bool> online-only;
     callback confirm();
 
     Text { text: @tr("Remove account"); font-size: Family.page-title; font-weight: Family.page-weight; }
@@ -399,7 +438,9 @@ component RemoveDialog inherits Dialog {
         Text { text: root.folder; color: Family.muted; font-size: Family.caption; overflow: elide; }
     }
     SelectableText {
-        text: @tr("FastSync stops syncing this account and forgets its login. The files on this computer and in the cloud are not deleted. Whatever is left in the .fastsync/trash folder there stays; delete it by hand.");
+        text: root.online-only
+            ? @tr("FastSync forgets this account's login. Nothing in the cloud is deleted.")
+            : @tr("FastSync stops syncing this account and forgets its login. The files on this computer and in the cloud are not deleted. Whatever is left in the .fastsync/trash folder there stays; delete it by hand.");
         avail: root.text-avail;
     }
     HorizontalLayout {
@@ -479,6 +520,17 @@ component AddDialog inherits Dialog {
     in-out property <int> kind;
     in-out property <string> local;
     in-out property <bool> download-only;
+    // Never synced, only browsed. Chosen when adding; `can-mount` hides the choice where there is no FUSE.
+    in-out property <bool> online-only;
+    // Online only: whether Browse cloud may change the cloud. Off unless asked for.
+    in-out property <bool> read-write;
+    // Online only: empty = the default folder.
+    in-out property <string> mount-dir;
+    in property <bool> can-mount;
+    // Flatpak without the permission to mount: the command that grants it.
+    in property <string> mount-help;
+    // Off: a new account can only be a synced Dropbox one.
+    in property <bool> experimental;
     in-out property <string> email;
     in-out property <string> password;
     // The id of the account being edited; empty when adding. Editing keeps the service and its login.
@@ -515,8 +567,24 @@ component AddDialog inherits Dialog {
         PrefRow {
             label: @tr("Service");
             // The service of an existing account cannot change: plain text, not a greyed-out box.
-            if root.edit-id != "": Text {
+            if root.edit-id != "" || !root.experimental: Text {
                 text: ["Dropbox", "Google Drive", "OneDrive", "MEGA"][root.kind];
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                width: Family.control-width;
+            }
+            if root.edit-id == "" && root.experimental: ComboBox {
+                width: Family.control-width;
+                enabled: !root.busy;
+                model: ["Dropbox", "Google Drive", "OneDrive", "MEGA"];
+                current-index <=> root.kind;
+            }
+        }
+        if root.can-mount || root.online-only: PrefRow {
+            label: @tr("Mode");
+            // Fixed once added, like the service.
+            if root.edit-id != "": Text {
+                text: root.online-only ? @tr("Online only") : @tr("Sync a folder");
                 vertical-alignment: center;
                 horizontal-alignment: right;
                 width: Family.control-width;
@@ -524,11 +592,54 @@ component AddDialog inherits Dialog {
             if root.edit-id == "": ComboBox {
                 width: Family.control-width;
                 enabled: !root.busy;
-                model: ["Dropbox", "Google Drive", "OneDrive", "MEGA"];
-                current-index <=> root.kind;
+                model: [@tr("Sync a folder"), @tr("Online only")];
+                current-index: root.online-only ? 1 : 0;
+                selected => { root.online-only = self.current-index == 1; }
             }
         }
-        VerticalLayout {
+        if !root.can-mount && root.mount-help != "" && (root.edit-id == "" || root.online-only): VerticalLayout {
+            spacing: Family.gap-s;
+            HintText {
+                text: @tr("Online only and Browse cloud need access outside the Flatpak sandbox, which lets FastSync run any program as you. To allow it, run this command, then quit FastSync from the tray and open it again:");
+                avail: root.text-avail;
+            }
+            SelectableText {
+                text: root.mount-help;
+                font-size: Family.caption;
+                avail: root.text-avail;
+            }
+        }
+        // Unlike the mode, it can be changed later.
+        if root.online-only: PrefRow {
+            label: @tr("Access");
+            ComboBox {
+                width: Family.control-width;
+                enabled: !root.busy;
+                model: [@tr("Read-only"), @tr("Read and write")];
+                current-index: root.read-write ? 1 : 0;
+                selected => { root.read-write = self.current-index == 1; }
+            }
+        }
+        if root.online-only: HintText {
+            text: root.read-write
+                ? @tr("Nothing is synced or kept in a folder here. Open folder shows your files and downloads them when opened; deleting one there deletes it in the cloud.")
+                : @tr("Nothing is synced or kept in a folder here. Open folder shows your files and downloads them when opened. Nothing in the cloud can be changed there.");
+            avail: root.text-avail;
+        }
+        if root.online-only: VerticalLayout {
+            spacing: Family.gap-s;
+            Text { text: @tr("Mount folder (empty or new)"); color: Family.muted; font-size: Family.caption; }
+            HorizontalLayout {
+                spacing: Family.gap-s;
+                LineEdit {
+                    text <=> root.mount-dir;
+                    enabled: !root.busy;
+                    horizontal-stretch: 1;
+                }
+                Button { text: @tr("Browse…"); enabled: !root.busy; clicked => { root.pick-folder(); } }
+            }
+        }
+        if !root.online-only: VerticalLayout {
             spacing: Family.gap-s;
             Text { text: @tr("Local folder"); color: Family.muted; font-size: Family.caption; }
             HorizontalLayout {
@@ -538,7 +649,7 @@ component AddDialog inherits Dialog {
             }
         }
         // Its own group: glued to the field above it, the checkbox read as part of the folder input.
-        VerticalLayout {
+        if !root.online-only: VerticalLayout {
             spacing: Family.gap-s;
             CheckBox {
                 text: @tr("Download only (mirror the cloud)");
@@ -576,30 +687,30 @@ component AddDialog inherits Dialog {
         // Dropbox, Google Drive and OneDrive log in through OAuth, so they can use the user's own app.
         if root.kind != 3: VerticalLayout {
             spacing: Family.gap-m;
-            if root.edit-id != "" && !root.relogin: HintText {
-                text: @tr("If Save opens the browser, sign in with the same account as before.");
+            if root.edit-id != "": HintText {
+                text: @tr("If Save opens the browser, use the same account. For another one, remove this and add it.");
                 avail: root.text-avail;
             }
             if root.edit-id != "" && root.kind != 3: CheckBox {
-                text: @tr("Sign in again (to switch the account)");
+                text: @tr("Sign in again");
                 enabled: !root.busy;
                 checked <=> root.relogin;
             }
-            HorizontalLayout {
-                spacing: Family.gap-m;
-                CheckBox {
-                    text: @tr("Use my own client ID (advanced)");
-                    enabled: !root.busy;
-                    checked <=> root.own-client;
-                    horizontal-stretch: 1;
-                }
-                if root.own-client: Button { text: @tr("How to get one"); clicked => { root.open-help(); } }
+            CheckBox {
+                text: @tr("Use my own client ID (advanced)");
+                enabled: !root.busy;
+                checked <=> root.own-client;
             }
             if root.own-client: VerticalLayout {
                 spacing: Family.gap-m;
                 HintText {
                     text: @tr("Avoids the shared limits of the built-in one, which can stop syncing for a while.");
                     avail: root.text-avail;
+                }
+                // Not beside the checkbox: together they were wider than the dialog in Portuguese.
+                HorizontalLayout {
+                    alignment: start;
+                    Button { text: @tr("How to get one"); clicked => { root.open-help(); } }
                 }
                 // One under the other: a client ID is long, and side by side it was cut off.
                 VerticalLayout {
@@ -639,7 +750,8 @@ component AddDialog inherits Dialog {
         alignment: end;
         Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
         Button {
-            text: root.edit-id == "" ? @tr("Log in") : @tr("Next");
+            // An online-only edit has no folder step to go on to.
+            text: root.edit-id == "" ? @tr("Log in") : root.online-only ? @tr("Save") : @tr("Next");
             primary: true;
             enabled: !root.busy;
             clicked => { root.submit(); }
@@ -991,6 +1103,11 @@ component AccountCard inherits Rectangle {
     callback restore-files();
     callback open-folder();
     callback open-web();
+    in property <bool> can-mount;
+    callback browse-cloud();
+    // Mounts without opening the folder (`browse-cloud` does both).
+    callback mount();
+    callback unmount();
     callback edit();
     callback remove();
     callback open-log();
@@ -1021,8 +1138,12 @@ component AccountCard inherits Rectangle {
     // First child, so the card's content is drawn over it; a right click on the card opens the same menu.
     menu-area := ContextMenuArea {
         Menu {
-            MenuItem { title: @tr("Sync now"); activated => { root.sync-now(); } }
+            if !root.acct.online-only: MenuItem { title: @tr("Sync now"); activated => { root.sync-now(); } }
             MenuItem { title: @tr("Open in browser"); activated => { root.open-web(); } }
+            // An online-only card has this as its button.
+            if root.can-mount && !root.acct.online-only: MenuItem { title: @tr("Browse cloud"); activated => { root.browse-cloud(); } }
+            if root.acct.online-only && root.can-mount && !root.acct.mounted: MenuItem { title: @tr("Mount cloud"); activated => { root.mount(); } }
+            if root.acct.mounted: MenuItem { title: @tr("Unmount cloud"); activated => { root.unmount(); } }
             MenuItem { title: @tr("Edit account"); activated => { root.edit(); } }
             MenuSeparator { }
             MenuItem { title: @tr("Remove account"); activated => { root.remove(); } }
@@ -1043,7 +1164,15 @@ component AccountCard inherits Rectangle {
                 spacing: Family.gap-m;
                 Text { text: root.acct.provider; font-weight: Family.section-weight; vertical-alignment: center; }
                 if root.attention: AlertIcon { tone: root.tone; y: (parent.height - self.height) / 2; }
-                if !root.attention: Rectangle {
+                // A cloud instead of the status dot: the kind of account, readable by shape.
+                if root.acct.online-only: Icon {
+                    source: @image-url("icons/cloud.svg");
+                    tone: root.tone;
+                    width: 14px;
+                    height: 14px;
+                    y: (parent.height - self.height) / 2;
+                }
+                if !root.attention && !root.acct.online-only: Rectangle {
                     width: 8px;
                     height: 8px;
                     border-radius: 4px;
@@ -1051,7 +1180,8 @@ component AccountCard inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                 }
                 Text {
-                    text: root.acct.state == 0 ? @tr("Up to date")
+                    text: root.acct.online-only ? @tr("Online only")
+                        : root.acct.state == 0 ? @tr("Up to date")
                         : root.acct.state == 1 ? @tr("Syncing…")
                         : root.acct.state == 2 ? @tr("Paused")
                         : root.acct.state == 3 ? @tr("Needs attention") : @tr("Stopped");
@@ -1059,7 +1189,11 @@ component AccountCard inherits Rectangle {
                     vertical-alignment: center;
                 }
                 // A mode, not a status: neutral. On the name line so a long path cannot elide it away.
-                if root.acct.download-only: NeutralBadge { text: @tr("Download only"); }
+                // For an online-only account the same flag means a read-only mount.
+                if root.acct.download-only: NeutralBadge { text: root.acct.online-only ? @tr("Read-only") : @tr("Download only"); }
+                // An online-only card always says which it is; a synced one only while mounted.
+                if root.acct.mounted: NeutralBadge { text: @tr("Mounted"); }
+                if root.acct.online-only && !root.acct.mounted: NeutralBadge { text: @tr("Not mounted"); }
                 Rectangle { horizontal-stretch: 1; }
             }
             Text { text: root.acct.folder; color: Family.muted; font-size: Family.caption; overflow: elide; }
@@ -1076,13 +1210,24 @@ component AccountCard inherits Rectangle {
             alignment: center;
             HorizontalLayout {
                 spacing: Family.gap-s;
-                IconButton {
+                if !root.acct.online-only: IconButton {
                     glyph: root.acct.state == 2 ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
                     label: root.acct.state == 2 ? @tr("Resume") : @tr("Pause");
                     clicked => { root.toggle-pause(); }
                 }
-                IconButton { glyph: @image-url("icons/folder.svg"); label: @tr("Open folder"); clicked => { root.open-folder(); } }
-                IconButton { glyph: @image-url("icons/history.svg"); label: @tr("Activity"); clicked => { root.open-log(); } }
+                if !root.acct.online-only: IconButton { glyph: @image-url("icons/folder.svg"); label: @tr("Open folder"); clicked => { root.open-folder(); } }
+                if !root.acct.online-only: IconButton { glyph: @image-url("icons/history.svg"); label: @tr("Activity"); clicked => { root.open-log(); } }
+                // Online only: Mount/Unmount where Pause sits, the folder is its cloud, and a blank where Activity
+                // sits, so the folder and menu columns line up with the other cards.
+                if root.acct.online-only && root.can-mount: IconButton {
+                    glyph: root.acct.mounted ? @image-url("icons/unplug.svg") : @image-url("icons/plug.svg");
+                    label: root.acct.mounted ? @tr("Unmount cloud") : @tr("Mount cloud");
+                    clicked => {
+                        if root.acct.mounted { root.unmount(); } else { root.mount(); }
+                    }
+                }
+                if root.acct.online-only && root.can-mount: IconButton { glyph: @image-url("icons/folder.svg"); label: @tr("Open folder"); clicked => { root.browse-cloud(); } }
+                if root.acct.online-only: Rectangle { width: Family.control-height; }
                 // The rarer actions; Remove is last, after a separator, away from Edit.
                 more := IconButton {
                     glyph: @image-url("icons/more.svg");
@@ -1146,6 +1291,22 @@ component AccountCard inherits Rectangle {
             if root.acct.total > 0 && root.acct.transfer != 5: ProgressBar { progress: root.acct.done / root.acct.total; }
         }
         // Under the row, so a long message gets the whole card width. The raw message can be selected and copied.
+        // About the mounted cloud folder, apart from the sync's own state: it must not overwrite it.
+        if root.acct.uploads > 0: Text {
+            text: root.acct.uploads == 1 ? @tr("1 file in the cloud folder waiting to upload") : @tr("{} files in the cloud folder waiting to upload", root.acct.uploads);
+            color: Family.muted;
+            font-size: Family.caption;
+        }
+        // Icon and words, not colour alone.
+        if root.acct.upload-failed != "": HorizontalLayout {
+            spacing: Family.gap-m;
+            AlertIcon { tone: Family.danger; y: 0px; }
+            HintText {
+                text: @tr("Could not upload {} from the cloud folder after {} tries. FastSync keeps trying.", root.acct.upload-failed, root.acct.upload-tries);
+                avail: root.width - 48px;
+                horizontal-stretch: 1;
+            }
+        }
         if root.acct.state == 3: SelectableText {
             text: root.acct.detail;
             color: Family.muted;
@@ -1213,6 +1374,9 @@ export component Main inherits Window {
     in-out property <int> add-kind: 0;
     in-out property <string> add-local;
     in-out property <bool> add-download-only;
+    in-out property <bool> add-online-only;
+    in-out property <bool> add-read-write;
+    in-out property <string> add-mount-dir;
     // The account being edited (empty when adding).
     in-out property <string> add-edit-id;
     in-out property <string> add-email;
@@ -1234,6 +1398,7 @@ export component Main inherits Window {
     in-out property <string> remove-id;
     in-out property <string> remove-name;
     in-out property <string> remove-folder;
+    in-out property <bool> remove-online-only;
     // The share link dialog (file manager action).
     in-out property <bool> share-open: false;
     in property <string> share-name;
@@ -1265,6 +1430,11 @@ export component Main inherits Window {
     callback toggle-pause(string);
     callback open-folder(string);
     callback open-web(string);
+    in property <bool> can-mount;
+    in property <string> mount-help;
+    callback browse-cloud(string);
+    callback unmount-cloud(string);
+    callback mount-cloud(string);
     callback remove-account(string);
     callback edit-account(string);
     callback folders-toggle(int);
@@ -1280,6 +1450,8 @@ export component Main inherits Window {
     callback theme-changed(int);
     callback language-changed(int);
     callback file-emblems-changed(bool);
+    callback experimental-changed(bool);
+    in-out property <bool> experimental: false;
     callback autostart-changed(bool);
     in-out property <bool> autostart: false;
     callback trash-days-changed(int);
@@ -1306,6 +1478,7 @@ export component Main inherits Window {
     }
     changed language-index => { root.language-changed(root.language-index); }
     changed file-emblems => { root.file-emblems-changed(root.file-emblems); }
+    changed experimental => { root.experimental-changed(root.experimental); }
     changed autostart => { root.autostart-changed(root.autostart); }
     changed trash-days => { root.trash-days-changed(root.trash-days); }
     changed walk-minutes => { root.walk-minutes-changed(root.walk-minutes); }
@@ -1330,7 +1503,8 @@ export component Main inherits Window {
                 Text { text: "FastSync"; font-size: Family.title; font-weight: Family.section-weight; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
                 // With no account the empty state below carries the one Add button.
-                if root.accounts.length > 0: Button { text: @tr("Add account"); clicked => { root.add-open = true; } }
+                // `add-kind-changed` fills in the default folders for the accounts there are now.
+                if root.accounts.length > 0: Button { text: @tr("Add account"); clicked => { root.add-kind-changed(root.add-kind); root.add-open = true; } }
                 // The burger: opens the preferences dialog (Appearance, Language, About).
                 MenuButton {
                     // The kit's 28 px button beside a 32 px one: centred, not top-aligned.
@@ -1376,12 +1550,18 @@ export component Main inherits Window {
                         toggle-pause => { root.toggle-pause(a.id); }
                         open-folder => { root.open-folder(a.id); }
                         open-web => { root.open-web(a.id); }
+                        // An existing online-only account keeps its buttons; Unmount shows whenever mounted.
+                        can-mount: root.can-mount && (root.experimental || a.online-only);
+                        browse-cloud => { root.browse-cloud(a.id); }
+                        unmount => { root.unmount-cloud(a.id); }
+                        mount => { root.mount-cloud(a.id); }
                         edit => { root.edit-account(a.id); }
                         open-log => { root.open-log(a.id); }
                         remove => {
                             root.remove-id = a.id;
                             root.remove-name = a.provider;
                             root.remove-folder = a.folder;
+                            root.remove-online-only = a.online-only;
                             root.remove-open = true;
                         }
                     }
@@ -1417,7 +1597,7 @@ export component Main inherits Window {
                         }
                         HorizontalLayout {
                             alignment: center;
-                            Button { text: @tr("Add account"); primary: true; clicked => { root.add-open = true; } }
+                            Button { text: @tr("Add account"); primary: true; clicked => { root.add-kind-changed(root.add-kind); root.add-open = true; } }
                         }
                     }
                 }
@@ -1433,6 +1613,13 @@ export component Main inherits Window {
         kind <=> root.add-kind;
         local <=> root.add-local;
         download-only <=> root.add-download-only;
+        online-only <=> root.add-online-only;
+        read-write <=> root.add-read-write;
+        mount-dir <=> root.add-mount-dir;
+        experimental: root.experimental;
+        can-mount: root.can-mount && root.experimental;
+        // An existing online-only account being edited still needs to be told how to allow mounting.
+        mount-help: root.experimental || root.add-online-only ? root.mount-help : "";
         email <=> root.add-email;
         password <=> root.add-password;
         edit-id: root.add-edit-id;
@@ -1496,6 +1683,7 @@ export component Main inherits Window {
         height: root.height;
         name: root.remove-name;
         folder: root.remove-folder;
+        online-only: root.remove-online-only;
         confirm => {
             root.remove-open = false;
             root.remove-account(root.remove-id);
@@ -1525,6 +1713,7 @@ export component Main inherits Window {
         color-scheme-index <=> root.color-scheme-index;
         language-index <=> root.language-index;
         file-emblems <=> root.file-emblems;
+        experimental <=> root.experimental;
         autostart <=> root.autostart;
         trash-summary: root.trash-summary;
         trash-files: root.trash-files;

@@ -3,6 +3,7 @@
 use std::{fs, sync::Arc};
 
 use fastsync_core::{
+    accounts::{self, Account},
     db::Db,
     engine::Engine,
     rclone::{Rclone, RcloneRemote, available},
@@ -347,5 +348,97 @@ fn an_old_drive_login_gets_skip_shortcuts_and_keeps_the_rest() {
     rc.skip_shortcuts("old").unwrap();
     rc.skip_shortcuts("plain").unwrap();
     assert!(rc.config_get("plain").unwrap().get("skip_shortcuts").is_none());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// "Browse cloud": the rc answers it relies on. Also skipped without FUSE.
+#[test]
+fn mount_uploads_and_unmount() {
+    if !available() || !std::path::Path::new("/dev/fuse").exists() {
+        eprintln!("skipped: rclone or FUSE not found");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fastsync-mount-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (cloud, dir) = (base.join("cloud"), base.join("My (cloud)"));
+    // Before the mount: it keeps its folder listing, so a folder made later is not seen.
+    fs::create_dir_all(cloud.join("locked")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    // A named remote that wraps nothing, like the real providers': mounts are matched to accounts by its name.
+    fs::write(base.join("rclone.conf"), "[a1]\ntype = local\n").unwrap();
+    let rc = Rclone::start(&base.join("rclone.conf")).expect("rclone rcd starts");
+    let fs_name = format!("a1:{}", cloud.to_string_lossy());
+    if let Err(e) = rc.mount(&fs_name, &dir, false, true) {
+        eprintln!("skipped: cannot mount here ({e})");
+        return;
+    }
+    let mounts = rc.list_mounts().unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].1, dir.to_string_lossy());
+    assert!(accounts::owns_fs("a1", &mounts[0].0), "{}", mounts[0].0);
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let ours = [Account {
+        id: "a1".into(),
+        ..Account::default()
+    }];
+    assert!(accounts::is_our_mount(&info, &dir, &ours), "{info}");
+    // What the card's "Mounted" reads, against the kernel's own escaping.
+    // `contains`: an earlier run that failed may have left its own mount behind.
+    assert!(accounts::mounted_at(&info, "a1").contains(&dir), "{info}");
+    fs::write(dir.join("new.txt"), "new").unwrap();
+    // rclone holds the upload back for some seconds: it must show as pending until the file is in the cloud.
+    // FUSE hands the closed file over a moment after `write` returns, so it is not queued at once.
+    let queued = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        rc.pending_uploads(&mounts[0].0).unwrap() == 1
+    });
+    assert!(queued, "the upload never showed as pending");
+    // Remove account's rule, against rclone's real cache layout: an unsent file keeps the account's cache folder.
+    let kept = accounts::drop_vfs_cache(&rc.cache_dir().unwrap(), "a1").expect_err("kept while unsent");
+    assert!(
+        kept.iter()
+            .any(|d| d.join(cloud.strip_prefix("/").unwrap()).join("new.txt").exists()),
+        "{kept:?}"
+    );
+    for _ in 0..300 {
+        if rc.pending_uploads(&mounts[0].0).unwrap() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(fs::read_to_string(cloud.join("new.txt")).unwrap(), "new");
+    // An upload that cannot work stays queued and counts its attempts, which is what the card warns about.
+    use std::os::unix::fs::PermissionsExt;
+    let locked = cloud.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes through the permissions, so there is nothing to fail there.
+    if fs::write(locked.join("probe"), "x").is_err() {
+        fs::write(dir.join("locked/stuck.txt"), "x").unwrap();
+        type Check<'a> = &'a dyn Fn(&[(String, u64)]) -> bool;
+        let wait_for = |done: Check| {
+            (0..600).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                done(&rc.upload_queue(&mounts[0].0).unwrap())
+            })
+        };
+        // Not yet tried: a healthy waiting file must not look failed.
+        assert!(wait_for(&|q| q == [("locked/stuck.txt".to_owned(), 0)]), "never queued");
+        assert!(
+            wait_for(&|q| q.iter().any(|f| f.1 >= 2)),
+            "the attempts never counted up"
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(wait_for(&|q| q.is_empty()), "never retried successfully");
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    rc.unmount(&mounts[0].1).unwrap();
+    assert!(rc.list_mounts().unwrap().is_empty());
+    rc.mount(&fs_name, &dir, true, false).unwrap();
+    assert!(
+        fs::write(dir.join("no.txt"), "x").is_err(),
+        "a read-only mount refuses writes"
+    );
+    rc.unmount(&dir.to_string_lossy()).unwrap();
+    rc.shutdown();
     let _ = fs::remove_dir_all(&base);
 }

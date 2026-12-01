@@ -393,7 +393,7 @@ fn snapshot() -> Vec<Acct> {
     let s = crate::state();
     s.accounts
         .iter()
-        .filter(|a| a.local.starts_with('/'))
+        .filter(|a| a.has_folder())
         .map(|a| {
             let st = s.status.get(&a.id);
             Acct {

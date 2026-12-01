@@ -23,6 +23,11 @@ fn row(provider: &str, folder: &str, state: i32, detail: &str) -> AccountRow {
         deletes: 12,
         known: 20,
         download_only: false,
+        online_only: false,
+        mounted: false,
+        uploads: 0,
+        upload_failed: "".into(),
+        upload_tries: 0,
         transfer: 0,
         file: "".into(),
         done: 0,
@@ -184,7 +189,41 @@ pub fn apply(ui: &Main, mode: usize) {
     (all[10].transfer, all[10].file, all[10].done, all[10].total) = (7, "Planta casa".into(), 0, 25);
     // A server-side copy: no bytes travel, so no speed.
     (all[11].transfer, all[11].file, all[11].done, all[11].total) = (8, "eTeksScopia.sh3t".into(), 20, 25);
-    let count = [0, 1, 12][mode];
+    let count = [0, 1, 15][mode];
+    let mut all = all.to_vec();
+    // Online only, second so the snapshot shows it: no folder to sync, the line is where the cloud opens.
+    let online = AccountRow {
+        online_only: true,
+        download_only: true,
+        ..with_quota(row("MEGA", "/home/user/MEGA (cloud)", 2, ""), "4.2 GB", "20.0 GB", 21)
+    };
+    // A synced card whose cloud is also mounted, and a mounted online-only one with its Unmount: read-only, the
+    // widest name line.
+    all[0].mounted = mode == 2;
+    all[0].uploads = if mode == 2 { 12 } else { 0 };
+    // A writable cloud folder with an upload that keeps failing: a long name, to see it wrap.
+    let stuck = AccountRow {
+        online_only: true,
+        mounted: true,
+        uploads: 1,
+        upload_failed: "Projects/2026/quarterly reports/budget-final-FINAL-reviewed-v7.xlsx".into(),
+        upload_tries: 5,
+        ..row("OneDrive", "/home/user/OneDrive (cloud)", 2, "")
+    };
+    let browsing = AccountRow {
+        online_only: true,
+        mounted: true,
+        download_only: true,
+        ..with_quota(
+            row("Google Drive", "/home/user/Google Drive (cloud)", 2, ""),
+            "1.0 GB",
+            "15.0 GB",
+            6,
+        )
+    };
+    all.insert(1, stuck);
+    all.insert(1, browsing);
+    all.insert(1, online);
     ui.set_accounts(ModelRc::new(VecModel::from(all[..count].to_vec())));
     // The add dialog: plain when empty, "waiting for the browser" with one row, a long error with many.
     ui.set_add_busy(mode == 1);

@@ -1,11 +1,12 @@
 //! The sync state of one account: for each file, how both sides looked right after the last successful sync.
-use std::path::Path;
+use std::{cell::RefCell, collections::HashMap, path::Path, time::SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::decide::{Base, Sig};
 
-pub struct Db(Connection);
+/// The connection, when each file row was written since it was opened, and when that was (see `written`).
+pub struct Db(Connection, RefCell<HashMap<String, SystemTime>>, SystemTime);
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -45,7 +46,17 @@ impl Db {
     pub fn open_read(path: &Path) -> Option<Self> {
         let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         c.busy_timeout(std::time::Duration::from_millis(200)).ok()?;
-        Some(Self(c))
+        Some(Self::wrap(c))
+    }
+
+    fn wrap(c: Connection) -> Self {
+        Self(c, RefCell::default(), SystemTime::now())
+    }
+
+    /// The latest time the row of `path` can have been written. Kept in memory only: a row from before this start
+    /// answers with the start itself.
+    pub fn written(&self, path: &str) -> SystemTime {
+        self.1.borrow().get(path).copied().unwrap_or(self.2)
     }
 
     /// A synced file, a synced folder, or a folder with a synced file somewhere below it.
@@ -138,7 +149,7 @@ impl Db {
             tx.execute_batch("PRAGMA user_version=3")?;
             tx.commit()?;
         }
-        Ok(Self(c))
+        Ok(Self::wrap(c))
     }
 
     /// Opens a transaction for a long run of small writes (each commit of the first sync onto a folder that is already
@@ -294,6 +305,7 @@ impl Db {
                 hash.map(|(k, v)| format!("{k}:{v}"))
             ],
         )?;
+        self.1.borrow_mut().insert(path.to_string(), SystemTime::now());
         Ok(())
     }
 
@@ -319,6 +331,7 @@ impl Db {
 
     pub fn forget(&self, path: &str) -> Result<()> {
         self.0.execute("DELETE FROM files WHERE path=?", [path])?;
+        self.1.borrow_mut().remove(path);
         Ok(())
     }
 

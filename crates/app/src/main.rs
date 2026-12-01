@@ -1,7 +1,7 @@
 use fastsync_core::{
     accounts::{self, Account},
     engine::{empty_trash, excluded, purge_trash, toggle_excluded, trash_usage},
-    rclone::{Rclone, exclusions, is_embedded_client},
+    rclone::{self, Rclone, exclusions, is_embedded_client},
     runner::{self, Runner, Status},
     settings::{MAX_TRASH_DAYS, MAX_WALK_MINUTES, Settings},
 };
@@ -58,6 +58,8 @@ struct State {
     warned: HashSet<String>,
     /// Cloud usage per account id: (used, total) bytes, from `operations/about`. A failed read keeps the old value.
     quota: HashMap<String, (u64, Option<u64>)>,
+    /// Per account with a mounted cloud folder: its waiting uploads (`open::watch_uploads`).
+    uploads: HashMap<String, Uploads>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
@@ -73,6 +75,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         starting: HashSet::new(),
         warned: HashSet::new(),
         quota: HashMap::new(),
+        uploads: HashMap::new(),
     })
 });
 
@@ -83,6 +86,12 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The shared rclone process, started on first use. Started outside the lock: it takes a moment.
 fn rclone() -> Result<Arc<Rclone>, String> {
+    if let Some(rc) = state().rc.clone() {
+        return Ok(rc);
+    }
+    // One start at a time, or every account asking at once would start its own. Not `STATE`: the UI needs that.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rc) = state().rc.clone() {
         return Ok(rc);
     }
@@ -103,9 +112,18 @@ fn rclone() -> Result<Arc<Rclone>, String> {
     }
 }
 
+/// The command that lets the Flatpak `id` mount (see `rclone::host`).
+fn mount_override(id: &str) -> String {
+    format!("flatpak override --user --talk-name=org.freedesktop.Flatpak {id}")
+}
+
 /// Starts the account's runner unless one is running or being started: two workers on one DB would race, and a
 /// replaced `Runner` cannot be stopped any more (its timers keep it alive).
 fn start_account(acct: &Account, ui: slint::Weak<Main>) {
+    // An online-only account is never synced.
+    if !acct.has_folder() {
+        return;
+    }
     {
         let mut s = state();
         if s.runners.contains_key(&acct.id) || !s.starting.insert(acct.id.clone()) {
@@ -255,6 +273,7 @@ fn main() {
         ui.set_color_scheme_index(theme_index(&s.theme));
         ui.set_file_emblems(s.file_emblems);
         emblem::enable(s.file_emblems);
+        ui.set_experimental(s.experimental);
         #[cfg(debug_assertions)]
         let real = fixtures::mode().is_none();
         #[cfg(not(debug_assertions))]
@@ -274,6 +293,12 @@ fn main() {
         std::thread::spawn(emblem::install);
     }
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    // Fixtures render the menu item whatever this machine has.
+    ui.set_can_mount(fixture_run || can_mount());
+    // Not when it is granted and mounting still cannot work (`rclone::host` says why on stderr).
+    if !fixture_run && emblem::in_flatpak() && !rclone::host_allowed() {
+        ui.set_mount_help(mount_override(&std::env::var("FLATPAK_ID").unwrap_or_default()).into());
+    }
     ui.set_add_local(accounts::default_local("dropbox").into());
 
     let mut has_tray = false;
@@ -306,6 +331,10 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(15 * 60));
             }
         });
+        if can_mount() {
+            watch_uploads(ui.as_weak());
+            restore_mounts(ui.as_weak());
+        }
         let weak = ui.as_weak();
         let (w_open, w_quit) = (weak.clone(), weak.clone());
         let actions = tray::Actions {
@@ -321,7 +350,7 @@ fn main() {
                 }
             }),
             quit: Arc::new(move || {
-                let _ = w_quit.upgrade_in_event_loop(|_| quit());
+                let _ = w_quit.upgrade_in_event_loop(|ui| quit(ui.as_weak()));
             }),
         };
         let handle = tray::spawn(tray_labels(&ui), actions);
@@ -370,7 +399,7 @@ fn main() {
         move |id| {
             let start = {
                 let mut s = state();
-                let Some(a) = s.accounts.iter_mut().find(|a| a.id == id.as_str()) else {
+                let Some(a) = s.accounts.iter_mut().find(|a| a.id == id.as_str() && a.has_folder()) else {
                     return;
                 };
                 a.paused = !a.paused;
@@ -415,42 +444,31 @@ fn main() {
             xdg_open(u.to_string());
         }
     });
+    ui.on_browse_cloud({
+        let weak = ui.as_weak();
+        move |id| browse(id.to_string(), true, weak.clone())
+    });
+    ui.on_mount_cloud({
+        let weak = ui.as_weak();
+        move |id| browse(id.to_string(), false, weak.clone())
+    });
+    ui.on_unmount_cloud({
+        let weak = ui.as_weak();
+        move |id| unmount(id.to_string(), weak.clone())
+    });
     ui.on_remove_account({
         let weak = ui.as_weak();
         move |id| {
-            let (rc, id, local, runner) = {
-                let mut s = state();
-                let runner = s.runners.remove(id.as_str());
-                let local = s.accounts.iter().find(|a| a.id == id.as_str()).map(|a| a.local.clone());
-                s.accounts.retain(|a| a.id != id.as_str());
-                s.status.remove(id.as_str());
-                accounts::save(&s.accounts);
-                (s.rc.clone(), id.to_string(), local.unwrap_or_default(), runner)
-            };
-            // Only the link is removed: the local files stay where they are. The token and the DB go.
+            let (weak, id) = (weak.clone(), id.to_string());
             std::thread::spawn(move || {
-                // A run in progress ends at its next file or folder (`stop` raises the cancel flag): wait for it, or
-                // it keeps moving files for a removed account, then its last status comes back.
-                if let Some(r) = runner {
-                    r.stop_and_wait();
+                // Removing the login would strand the uploads of its cloud folder.
+                if !unmount_idle(&id) {
+                    return warn(&weak, |tr| {
+                        (tr.invoke_notify_remove_busy_title(), tr.invoke_notify_remove_busy())
+                    });
                 }
-                state().status.remove(id.as_str());
-                // The trash of a removed account is no longer counted or aged by anything: drop what is already old.
-                // Only old batches: the same folder may already belong to a new account, which is writing into
-                // `.fastsync` (so neither `tmp` nor the folder itself is removed here).
-                if !local.is_empty() {
-                    let _ = purge_trash(Path::new(&local), TRASH_DAYS.load(std::sync::atomic::Ordering::SeqCst));
-                }
-                if let Some(rc) = rc {
-                    rc.config_delete(&id);
-                }
-                if let Some(dir) = accounts::account_dir(&id) {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
+                let _ = weak.upgrade_in_event_loop(move |ui| remove_account(&ui, &id));
             });
-            if let Some(ui) = weak.upgrade() {
-                refresh(&ui);
-            }
         }
     });
     ui.on_edit_account({
@@ -465,6 +483,11 @@ fn main() {
             ui.set_add_kind(accounts::PROVIDERS.iter().position(|(k, _)| *k == a.kind).unwrap_or(0) as i32);
             ui.set_add_local(a.local.as_str().into());
             ui.set_add_download_only(a.download_only);
+            ui.set_add_online_only(a.online_only);
+            ui.set_add_read_write(!a.download_only);
+            let accounts = state().accounts.clone();
+            let mount_dir = accounts::mount_point(&accounts, &a.id, &home()).unwrap_or_default();
+            ui.set_add_mount_dir(mount_dir.to_string_lossy().as_ref().into());
             ui.set_add_error("".into());
             ui.set_add_open(true);
             // The saved login fills the fields (MEGA's email, an own client ID): off the UI thread, as rclone may
@@ -610,10 +633,14 @@ fn main() {
             ui.set_folders_busy(true);
             let weak = ui.as_weak();
             std::thread::spawn(move || {
-                apply_folders(&id, &local, adding, excluded, download_only, weak.clone());
-                let _ = weak.upgrade_in_event_loop(|ui| {
+                let saved = apply_folders(&id, &local, adding, excluded, download_only, weak.clone());
+                let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_folders_busy(false);
-                    ui.set_folders_open(false);
+                    if saved {
+                        ui.set_folders_open(false);
+                    } else {
+                        ui.set_folders_error(ui.global::<Tr>().invoke_notify_remove_busy());
+                    }
                     refresh(&ui);
                 });
             });
@@ -621,8 +648,15 @@ fn main() {
     });
     ui.on_add_kind_changed({
         let weak = ui.as_weak();
-        move |index| {
+        move |mut index| {
             let Some(ui) = weak.upgrade() else { return };
+            // Both Add buttons come through here: a service or mode left over from an edit must not stay hidden
+            // in the next Add.
+            if !fixture_run && !ui.get_experimental() && ui.get_add_edit_id().is_empty() {
+                index = 0;
+                ui.set_add_kind(0);
+                ui.set_add_online_only(false);
+            }
             let local = ui.get_add_local();
             // Follow the provider's default folder name, unless the user typed their own (never when editing).
             let untouched = ui.get_add_edit_id().is_empty()
@@ -635,6 +669,19 @@ fn main() {
                 usize::try_from(index).ok().and_then(|i| accounts::PROVIDERS.get(i)),
             ) {
                 ui.set_add_local(accounts::default_local(kind).into());
+            }
+            // The same for the mount folder.
+            let mount_dir = ui.get_add_mount_dir();
+            let untouched = ui.get_add_edit_id().is_empty()
+                && (mount_dir.is_empty()
+                    || accounts::PROVIDERS
+                        .iter()
+                        .any(|(k, _)| suggested_mount_dir(k) == mount_dir.as_str()));
+            if let (true, Some((kind, _))) = (
+                untouched,
+                usize::try_from(index).ok().and_then(|i| accounts::PROVIDERS.get(i)),
+            ) {
+                ui.set_add_mount_dir(suggested_mount_dir(kind).into());
             }
         }
     });
@@ -663,139 +710,9 @@ fn main() {
     ui.on_add_submit({
         let weak = ui.as_weak();
         move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let tr = ui.global::<Tr>();
-            let local = ui.get_add_local().trim().trim_end_matches('/').to_string();
-            let fail = |m: String| ui.set_add_error(m.into());
-            let edit_id = ui.get_add_edit_id().to_string();
-            if let Err(m) = check_local(&ui, &local, &edit_id) {
-                return fail(m);
+            if let Some(ui) = weak.upgrade() {
+                add_submit(&ui);
             }
-            if !edit_id.is_empty() {
-                let download_only = ui.get_add_download_only();
-                let is_mega = state().accounts.iter().any(|a| a.id == edit_id && a.kind == "mega");
-                // The client fields only take effect through a new login (a token belongs to its client), so a
-                // changed pair logs in first and then goes on to the picker. Not yet read = only a filled pair counts.
-                let wanted = if ui.get_add_own_client() {
-                    (
-                        ui.get_add_client_id().trim().to_string(),
-                        ui.get_add_client_secret().trim().to_string(),
-                    )
-                } else {
-                    Default::default()
-                };
-                let changed = match state().edit_client.clone() {
-                    Some(saved) => saved != wanted,
-                    None => !wanted.0.is_empty(),
-                };
-                // MEGA: a typed password is the request to update the login (the field is never prefilled).
-                if (is_mega && !ui.get_add_password().is_empty()) || (!is_mega && (changed || ui.get_add_relogin())) {
-                    return reauth(&ui, (local, download_only));
-                }
-                return begin_edit(&ui, &edit_id, local, download_only, true);
-            }
-            let kind = accounts::PROVIDERS[ui.get_add_kind().clamp(0, 3) as usize].0;
-            let creds = (kind == "mega").then(|| (ui.get_add_email().to_string(), ui.get_add_password().to_string()));
-            // The user's own OAuth app (empty = rclone's shared one). MEGA has no OAuth, so it is ignored there.
-            let (id, secret) = (
-                ui.get_add_client_id().trim().to_string(),
-                ui.get_add_client_secret().trim().to_string(),
-            );
-            if kind != "mega" && !valid_client(&id, &secret) {
-                return fail(tr.invoke_error_client().into());
-            }
-            let client = (kind != "mega" && !id.is_empty()).then_some((id, secret));
-            ui.set_add_error("".into());
-            ui.set_add_busy(true);
-            let my_gen = {
-                let mut s = state();
-                s.login_gen += 1;
-                s.login_gen
-            };
-            let acct = Account {
-                id: accounts::new_id(&state().accounts),
-                kind: kind.into(),
-                local,
-                download_only: ui.get_add_download_only(),
-                ..Default::default()
-            };
-            let weak = ui.as_weak();
-            // The login blocks until the user finishes in the browser, so it runs off the UI thread. Listing the
-            // folders right after it is the check that the connection works: only then is the account kept.
-            std::thread::spawn(move || {
-                let fs = remote_fs(&acct);
-                // The flag tells a failed listing (`true`) from a failed login.
-                let result = rclone()
-                    .and_then(|rc| {
-                        rc.login(
-                            &acct.id,
-                            kind,
-                            creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-                            client.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
-                        )
-                    })
-                    .map_err(|e| (false, e))
-                    .and_then(|()| {
-                        rclone()
-                            .and_then(|rc| rc.list_dirs(&fs, "", &exclusions(kind)))
-                            .map_err(|e| (true, e))
-                    });
-                let mut s = state();
-                let current = s.login_gen == my_gen;
-                match result {
-                    Ok(dirs) if current => {
-                        // Saved paused: nothing downloads until the picker's Save (or Resume after its Cancel).
-                        let mut saved = acct.clone();
-                        saved.paused = true;
-                        s.accounts.push(saved);
-                        accounts::save(&s.accounts);
-                        drop(s);
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            reset_add(&ui);
-                            let picker = Picker {
-                                id: acct.id,
-                                kind: acct.kind,
-                                fs,
-                                local: acct.local,
-                                adding: true,
-                                download_only: acct.download_only,
-                                ..Default::default()
-                            };
-                            open_picker(&ui, picker, dirs);
-                            refresh(&ui);
-                        });
-                    }
-                    Err((listing, e)) if current => {
-                        let rc = s.rc.clone();
-                        drop(s);
-                        // The login may have worked and only the listing failed: no half-made account is kept.
-                        if let Some(rc) = rc {
-                            rc.config_delete(&acct.id);
-                        }
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            ui.set_add_busy(false);
-                            let tr = ui.global::<Tr>();
-                            let e: slint::SharedString = e.chars().take(500).collect::<String>().into();
-                            let msg = if missing_backend(&e) {
-                                tr.invoke_error_backend()
-                            } else if listing {
-                                tr.invoke_error_folders(e)
-                            } else {
-                                tr.invoke_error_login(e)
-                            };
-                            ui.set_add_error(msg);
-                        });
-                    }
-                    _ => {
-                        // Cancelled while the browser was open: forget the token that just arrived.
-                        let rc = s.rc.clone();
-                        drop(s);
-                        if let Some(rc) = rc {
-                            rc.config_delete(&acct.id);
-                        }
-                    }
-                }
-            });
         }
     });
     ui.on_theme_changed({
@@ -866,6 +783,26 @@ fn main() {
             emblem::enable(on);
             // The running extension is told by the server's next push; the file itself goes or comes now.
             std::thread::spawn(emblem::sync_extension);
+        }
+    });
+    ui.on_experimental_changed({
+        let settings = settings.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            // A cancelled Add may still hold a service or mode that is now hidden.
+            // Not with fixtures: it would close the dialog a snapshot page has just opened.
+            if !on
+                && !fixture_run
+                && let Some(ui) = weak.upgrade()
+            {
+                reset_add(&ui);
+            }
+            let mut s = settings.borrow_mut();
+            // Fixtures set it for their pages: that must not rewrite the real file.
+            if !fixture_run && s.experimental != on {
+                s.experimental = on;
+                s.save();
+            }
         }
     });
     ui.on_autostart_changed({
@@ -943,16 +880,37 @@ fn main() {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let title = ui.global::<Tr>().invoke_pick_folder_title().to_string();
+            // An online-only account has only the mount folder to choose.
+            let online_only = ui.get_add_online_only();
+            let tr = ui.global::<Tr>();
+            let title = if online_only {
+                tr.invoke_pick_mount_title()
+            } else {
+                tr.invoke_pick_folder_title()
+            };
+            let title = title.to_string();
             let weak = weak.clone();
             std::thread::spawn(move || {
                 if let Some(p) = portal::pick_folder(&title) {
-                    let _ = weak.upgrade_in_event_loop(move |ui| ui.set_add_local(p.to_string_lossy().as_ref().into()));
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let p = p.to_string_lossy().as_ref().into();
+                        if online_only {
+                            ui.set_add_mount_dir(p);
+                        } else {
+                            ui.set_add_local(p);
+                        }
+                    });
                 }
             });
         }
     });
     // Opens a dialog directly, for the same script.
+    #[cfg(debug_assertions)]
+    if fixture_run {
+        // Not this machine's setting: `add` and `settings` show it off, the others need what it offers.
+        let page = std::env::var("FASTSYNC_PAGE").unwrap_or_default();
+        ui.set_experimental(!matches!(page.as_str(), "add" | "settings"));
+    }
     #[cfg(debug_assertions)]
     match std::env::var("FASTSYNC_PAGE").as_deref() {
         Ok("remove") => {
@@ -968,6 +926,32 @@ fn main() {
             ui.set_add_own_client(true);
             ui.set_add_client_id("1234567890-abcdefg.apps.googleusercontent.com".into());
             ui.set_add_client_secret("GOCSPX-sample".into());
+            ui.set_add_open(true);
+        }
+        Ok("add-online") => {
+            ui.set_add_mount_dir("/home/user/Dropbox (cloud)".into());
+            ui.set_add_online_only(true);
+            // The many-rows run shows the other access: its label and its longer note.
+            ui.set_add_read_write(fixtures::mode() == Some(2));
+            ui.set_add_open(true);
+        }
+        Ok("edit-online") => {
+            ui.set_add_edit_id("a4".into());
+            ui.set_add_kind(3);
+            ui.set_add_online_only(true);
+            ui.set_add_mount_dir("/home/user/Cloud/MEGA".into());
+            ui.set_add_open(true);
+        }
+        Ok("remove-online") => {
+            ui.set_remove_name("MEGA".into());
+            ui.set_remove_folder("/home/user/MEGA (cloud)".into());
+            ui.set_remove_online_only(true);
+            ui.set_remove_open(true);
+        }
+        Ok("add-flatpak") => {
+            ui.set_can_mount(false);
+            // The longest id there is.
+            ui.set_mount_help(mount_override("io.github.evandro777.FastSync.Devel").into());
             ui.set_add_open(true);
         }
         Ok("add-mega") => {
@@ -1002,7 +986,7 @@ fn main() {
         Ok("main") | Err(_) => {}
         Ok(p) => {
             panic!(
-                "FASTSYNC_PAGE={p} is not main, add, add-own, add-mega, edit, edit-mega, folders, missing, remove, share, log, settings or about"
+                "FASTSYNC_PAGE={p} is not main, add, add-own, add-online, edit-online, remove-online, add-flatpak, add-mega, edit, edit-mega, folders, missing, remove, share, log, settings or about"
             )
         }
     }
@@ -1020,8 +1004,10 @@ fn main() {
             if let Some(ui) = weak.upgrade() {
                 save_size(&ui, &settings);
             }
-            if !has_tray {
-                quit();
+            if !has_tray && let Some(ui) = weak.upgrade() {
+                // Stays visible while Quit waits for uploads, so a second close can end the wait.
+                quit(ui.as_weak());
+                return slint::CloseRequestResponse::KeepWindowShown;
             }
             slint::CloseRequestResponse::HideWindow
         }
@@ -1035,13 +1021,77 @@ fn main() {
     save_size(&ui, &settings);
 }
 
-/// Stops rclone (statics are never dropped, so it would keep running) and ends the event loop.
-fn quit() {
+/// Removes the account (its cloud folder is already unmounted).
+fn remove_account(ui: &Main, id: &str) {
+    let (rc, id, local, runner) = {
+        let mut s = state();
+        let runner = s.runners.remove(id);
+        let local = s.accounts.iter().find(|a| a.id == id).map(|a| a.local.clone());
+        s.accounts.retain(|a| a.id != id);
+        s.status.remove(id);
+        accounts::save(&s.accounts);
+        (s.rc.clone(), id.to_string(), local.unwrap_or_default(), runner)
+    };
+    // Only the link is removed: the local files stay where they are. The token and the DB go.
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        // A run in progress ends at its next file or folder (`stop` raises the cancel flag): wait for it, or
+        // it keeps moving files for a removed account, then its last status comes back.
+        if let Some(r) = runner {
+            r.stop_and_wait();
+        }
+        state().status.remove(id.as_str());
+        // The trash of a removed account is no longer counted or aged by anything: drop what is already old.
+        // Only old batches: the same folder may already belong to a new account, which is writing into
+        // `.fastsync` (so neither `tmp` nor the folder itself is removed here).
+        if !local.is_empty() {
+            let _ = purge_trash(Path::new(&local), TRASH_DAYS.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        // Started when it was not: the login must leave rclone's config either way.
+        if let Some(rc) = rc.or_else(|| rclone().ok()) {
+            rc.config_delete(&id);
+            match rc.cache_dir().map(|cache| accounts::drop_vfs_cache(&cache, &id)) {
+                Ok(Ok(())) => {}
+                Ok(Err(kept)) => warn(&weak, move |tr| {
+                    let kept: Vec<_> = kept.iter().map(|d| d.to_string_lossy()).collect();
+                    let kept = kept.join(", ").into();
+                    (tr.invoke_notify_unsent_title(), tr.invoke_notify_unsent(kept))
+                }),
+                Err(e) => eprintln!("cannot find rclone's cache: {e}"),
+            }
+        }
+        if let Some(dir) = accounts::account_dir(&id) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    });
+    refresh(ui);
+}
+
+/// Waits for the mounted cloud folders (see `unmount_all`), then stops rclone and ends the event loop. Called again
+/// while waiting, it ends the wait.
+fn quit(weak: slint::Weak<Main>) {
+    if quit_asked() {
+        return;
+    }
     for r in state().runners.values() {
         r.stop();
     }
     // The extension sees the socket close and drops every emblem.
     emblem::stop();
+    let rc = state().rc.clone();
+    match rc {
+        Some(rc) if can_mount() => {
+            std::thread::spawn(move || {
+                unmount_all(&rc, &weak);
+                let _ = slint::invoke_from_event_loop(stop_rclone);
+            });
+        }
+        _ => stop_rclone(),
+    }
+}
+
+/// Stops rclone (statics are never dropped, so it would keep running) and ends the event loop.
+fn stop_rclone() {
     if let Some(rc) = state().rc.take() {
         rc.shutdown();
     }
@@ -1051,10 +1101,10 @@ fn quit() {
 fn toggle_all_paused(ui: &Main) {
     let to_start: Vec<Account> = {
         let mut s = state();
-        let pause = !s.accounts.iter().all(|a| a.paused);
+        let pause = !s.accounts.iter().filter(|a| a.has_folder()).all(|a| a.paused);
         let State { accounts, runners, .. } = &mut *s;
         let mut to_start = Vec::new();
-        for a in accounts.iter_mut() {
+        for a in accounts.iter_mut().filter(|a| a.has_folder()) {
             a.paused = pause;
             if let Some(r) = runners.get(&a.id) {
                 r.pause(pause);
@@ -1340,6 +1390,7 @@ mod tests {
             starting: HashSet::new(),
             warned: HashSet::new(),
             quota: HashMap::new(),
+            uploads: HashMap::new(),
         }
     }
 }

@@ -28,6 +28,8 @@ pub struct Settings {
     pub walk_minutes: u32,
     /// The same check's interval when the folder cannot be watched (no watch left, or inotify failed).
     pub walk_fallback_minutes: u32,
+    /// Offers what is little tested when adding: Google Drive, OneDrive, MEGA and the cloud mounts.
+    pub experimental: bool,
 }
 
 /// The Settings spin box allows up to this; a hand-edited larger value is clamped on load.
@@ -46,6 +48,7 @@ impl Default for Settings {
             trash_days: 90,
             walk_minutes: 5,
             walk_fallback_minutes: 2,
+            experimental: false,
         }
     }
 }
@@ -112,6 +115,7 @@ mod tests {
         let parsed: Settings = toml::from_str("width = 700").unwrap();
         assert_eq!((parsed.width, parsed.language.as_str()), (700, ""));
         assert!(parsed.file_emblems);
+        assert!(!parsed.experimental);
         assert!(!toml::from_str::<Settings>("file_emblems = false").unwrap().file_emblems);
         assert_eq!(parsed.trash_days, 90, "a file from before the option keeps the default");
         assert_eq!(toml::from_str::<Settings>("trash_days = 0").unwrap().trash_days, 0);
@@ -156,10 +160,12 @@ mod tests {
             trash_days: 30,
             walk_minutes: 15,
             walk_fallback_minutes: 1,
+            experimental: true,
         };
         s.save_to(&dir).unwrap();
         let loaded = Settings::load_from(&dir);
         assert!(!loaded.file_emblems);
+        assert!(loaded.experimental);
         assert_eq!(loaded.trash_days, 30);
         assert_eq!((loaded.walk_minutes, loaded.walk_fallback_minutes), (15, 1));
         assert_eq!(

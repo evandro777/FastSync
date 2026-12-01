@@ -115,7 +115,8 @@ pub(crate) fn open_picker(ui: &Main, mut picker: Picker, dirs: Vec<String>) {
 
 /// Saves the picker's choice: stops the account's runner (waiting until it lets go of the DB), resets the DB when the
 /// local folder changed (the new folder is then merged with the cloud, never read as "everything was deleted"), and
-/// starts a runner again. Off the UI thread: a run in progress finishes first.
+/// starts a runner again. Off the UI thread: a run in progress finishes first. False, and nothing saved, when the
+/// access changes but the mounted cloud folder cannot be unmounted.
 pub(crate) fn apply_folders(
     id: &str,
     local: &str,
@@ -123,13 +124,25 @@ pub(crate) fn apply_folders(
     excluded: Vec<String>,
     download_only: bool,
     ui: slint::Weak<Main>,
-) {
+) -> bool {
     let Some(old) = state().accounts.iter().find(|a| a.id == id).cloned() else {
-        return;
+        return true;
     };
     let local_changed = old.local != local;
     if !adding && !local_changed && old.excluded == excluded && old.download_only == download_only {
-        return;
+        return true;
+    }
+    // A cloud folder mounted read-write must not outlive a switch to download only, nor the reverse.
+    // Saved at once: stopping the runner below can take long, and a mount made meanwhile must get the new access.
+    let save_access = || {
+        let mut s = state();
+        if let Some(a) = s.accounts.iter_mut().find(|a| a.id == id) {
+            a.download_only = download_only;
+            accounts::save(&s.accounts);
+        }
+    };
+    if old.download_only != download_only && !unmount_idle_then(id, save_access) {
+        return false;
     }
     let runner = state().runners.remove(id);
     if let Some(r) = runner {
@@ -141,7 +154,7 @@ pub(crate) fn apply_folders(
     let acct = {
         let mut s = state();
         let Some(a) = s.accounts.iter_mut().find(|a| a.id == id) else {
-            return;
+            return true;
         };
         a.local = local.to_string();
         a.excluded = excluded;
@@ -154,5 +167,10 @@ pub(crate) fn apply_folders(
         accounts::save(&s.accounts);
         acct
     };
+    // Only now: the mount takes its access from the saved account.
+    if old.download_only != download_only {
+        remount_kept(id, ui.clone());
+    }
     start_account(&acct, ui);
+    true
 }

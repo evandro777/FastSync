@@ -499,7 +499,7 @@ impl<R: Remote> Engine<R> {
     /// folder that is not gone afterwards, leaves the jobs for the one-by-one delete. Runs after the delete guard.
     /// shortcut: at most `DIR_DELETE_TRIES` folders listed per run; the rest are deleted file by file.
     pub(super) fn delete_dirs(&self, plan: &mut Vec<Planned>, report: &mut Report) {
-        if self.download_only {
+        if self.download_only || !self.purge_folders {
             return;
         }
         let is_del = |p: &Planned| p.1 == Action::DeleteRemote && p.0.local.is_none() && p.0.remote.is_some();

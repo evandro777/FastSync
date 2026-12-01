@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     io::ErrorKind,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -273,12 +274,12 @@ pub struct Engine<R: Remote> {
     pub root: PathBuf,
     pub remote: R,
     pub db: Db,
-    /// The user accepted this many deletes (the count the card showed): the guard lets a run delete no more than that,
-    /// whatever the share, so a card that sat for days cannot approve a bigger delete than it named.
+    /// The user accepted this many deletes (the count the card showed). Only checked without `confirmed_paths`, where
+    /// the guard lets a run delete no more than that, whatever the share.
     pub confirmed_deletes: Option<usize>,
-    /// With `confirmed_deletes`: the very paths the stopped run held. A delete outside them stops again, so files that
-    /// went missing meanwhile are never approved by a card that did not name them. `None` (a hold saved by an older
-    /// release) keeps only the count.
+    /// With `confirmed_deletes`: the very paths the stopped run held. They pass; any other delete is judged by the
+    /// guard, so a card that sat for days cannot approve a mass delete it did not name. `None` (a hold saved by an
+    /// older release) keeps only the count.
     pub confirmed_paths: Option<HashSet<String>>,
     /// The user chose "Restore": every delete this run would make is turned into the opposite copy (a file gone from
     /// the cloud goes back up, one gone from here comes back down). Never in a mirror, which cannot upload.
@@ -292,6 +293,10 @@ pub struct Engine<R: Remote> {
     /// The cloud takes names that differ only by case for one file (Dropbox, OneDrive). Drive and MEGA keep both, so
     /// there such names are plain files and nothing is renamed or skipped for them.
     pub case_blind: bool,
+    /// The listing shows everything a folder purge would remove, so a deleted folder may go with one call
+    /// (`delete_dirs`). Not Drive or OneDrive: Google Docs and OneNote notebooks are hidden from listings, and a purge
+    /// takes them along. Off unless the caller knows.
+    pub purge_folders: bool,
     /// Read by the runner's ticker while `run` works.
     pub progress: std::sync::Arc<std::sync::Mutex<Progress>>,
     /// The files `run_transfers` is moving, for the file manager's emblems (the runner keeps the failed ones).
@@ -359,8 +364,12 @@ pub fn safe_rel(p: &str) -> bool {
 
 /// True when `path` is one of the unchecked folders (`list`) or sits inside one.
 pub fn excluded(path: &str, list: &[String]) -> bool {
-    list.iter()
-        .any(|e| path == e || path.strip_prefix(e.as_str()).is_some_and(|r| r.starts_with('/')))
+    list.iter().any(|e| is_within(path, e))
+}
+
+/// True when `p` is `q` or lies inside it.
+pub(crate) fn is_within(p: &str, q: &str) -> bool {
+    p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('/'))
 }
 
 /// The unchecked folders after the user ticks or unticks `path`. Unticking a folder makes its own entries redundant.
@@ -729,6 +738,7 @@ impl<R: Remote> Engine<R> {
             ignore: Rules::default(),
             download_only: false,
             case_blind: true,
+            purge_folders: false,
             progress: Default::default(),
             files: Default::default(),
             cancel: Default::default(),
@@ -1222,11 +1232,7 @@ impl<R: Remote> Engine<R> {
         // The listing already answered for these; ask the cloud only about the rest.
         // A folder listed in full (or confirmed gone) answers for every path under it: one the listing does not show is
         // not in the cloud, so it costs no `stat`.
-        let covered = |p: &str| {
-            listed_roots
-                .iter()
-                .any(|d| p == d || p.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
-        };
+        let covered = |p: &str| listed_roots.iter().any(|d| is_within(p, d));
         // Not for a name the listing holds in another case (a case-insensitive cloud takes them for one file: `lookup`
         // tells it as a clash) nor for a rename by case alone, which needs the real answers.
         let listed_lower: HashSet<String> = if self.case_blind {
@@ -1630,16 +1636,25 @@ impl<R: Remote> Engine<R> {
         };
         // Why it stops, if it does, as the code the activity log words: `cap` (more than the user confirmed), `share`
         // or `folder:<dir>`.
-        let stop = match self.confirmed_deletes {
-            Some(cap) => (deletes > cap
-                || self.confirmed_paths.as_ref().is_some_and(|ok| {
-                    plan.iter().any(|(w, a, _)| {
-                        matches!(a, Action::DeleteLocal | Action::DeleteRemote) && !ok.contains(&w.path)
+        let stop = match (self.confirmed_deletes, &self.confirmed_paths) {
+            // A hold saved without its paths: only the count can be checked.
+            (Some(cap), None) => (deletes > cap).then(|| "cap".to_string()),
+            // What the user confirmed passes; the rest is judged like any run, against what stays after those.
+            (_, confirmed) => {
+                let extra = plan
+                    .iter()
+                    .filter(|(w, a, _)| {
+                        matches!(a, Action::DeleteLocal | Action::DeleteRemote)
+                            && confirmed.as_ref().is_none_or(|ok| !ok.contains(&w.path))
                     })
-                }))
-            .then(|| "cap".to_string()),
-            None if !delete_guard_ok(deletes, known, GUARD_PERCENT) => Some("share".to_string()),
-            None => self.folder_wiped(&plan).map(|d| format!("folder:{d}")),
+                    .count();
+                if !delete_guard_ok(extra, known.saturating_sub(deletes - extra), GUARD_PERCENT) {
+                    Some("share".to_string())
+                } else {
+                    self.folder_wiped(&plan, confirmed.as_ref())
+                        .map(|d| format!("folder:{d}"))
+                }
+            }
         };
         // `folder_wiped` gives up its cloud lookups when cancelled: do not read that as "nothing to stop".
         if self.cancelled() {
@@ -1842,11 +1857,18 @@ impl<R: Remote> Engine<R> {
     /// disk mounted inside the synced folder that went away looks exactly like that, and stays under the account-wide
     /// share. A rule that hides a folder (a delete with the local file still there) is not counted. Neither is a folder
     /// the user deleted here: a vanished drive leaves its (empty) mount point behind, a deleted folder is gone. Nor a
-    /// folder that is gone from the cloud as well (deleted or renamed there; `Remote::stat` says `None`).
+    /// folder that is gone from the cloud as well (deleted or renamed there; `Remote::stat` says `None`). Nor one born
+    /// after every row it lost (replaced, as by a new clone's `.git`), nor one that lost only `confirmed` paths.
+    /// shortcut: a mount point removed and made again looks replaced; only the share rule applies to it.
     /// shortcut: a folder that held only a deleted subfolder is left empty and so looks like an unmount; it stops and
     /// asks once, which is the safe side.
-    fn folder_wiped(&self, plan: &[(Work, Action, Option<Base>)]) -> Option<String> {
+    fn folder_wiped(
+        &self,
+        plan: &[(Work, Action, Option<Base>)],
+        confirmed: Option<&HashSet<String>>,
+    ) -> Option<String> {
         let mut gone: HashMap<&str, usize> = HashMap::new();
+        let mut unconfirmed: HashSet<&str> = HashSet::new();
         for (w, a, _) in plan {
             let wiped = match a {
                 Action::DeleteLocal => true,
@@ -1858,19 +1880,36 @@ impl<R: Remote> Engine<R> {
                 // is a small share of its top folder.
                 for (i, _) in w.path.match_indices('/') {
                     *gone.entry(&w.path[..i]).or_default() += 1;
+                    if confirmed.is_none_or(|ok| !ok.contains(&w.path)) {
+                        unconfirmed.insert(&w.path[..i]);
+                    }
                 }
             }
         }
         // Only `NotFound` says the folder is gone; any other error keeps it judged.
         let deleted_here =
             |dir: &str| fs::symlink_metadata(self.root.join(dir)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        // Born after the rows were written: not the folder those files were synced in, so not their mount point. Another
+        // device is always judged: a freshly formatted drive mounted there is "born" new too.
+        let device = fs::metadata(&self.root).ok().map(|m| m.dev());
+        let replaced = |dir: &str, known: &[String]| {
+            fs::symlink_metadata(self.root.join(dir)).is_ok_and(|m| {
+                Some(m.dev()) == device
+                    && m.created()
+                        .is_ok_and(|born| known.iter().all(|p| self.db.written(p) < born))
+            })
+        };
         let mut wiped: Vec<&str> = gone
             .into_iter()
             // A mirror's local-only files have no row: only folders the DB knows are judged (the share rule covers it).
             .filter(|(dir, n)| {
                 *n >= MIN_FILES
+                    && unconfirmed.contains(dir)
                     && !deleted_here(dir)
-                    && self.db.under(dir).is_ok_and(|k| !k.is_empty() && *n >= k.len())
+                    && self
+                        .db
+                        .under(dir)
+                        .is_ok_and(|k| !k.is_empty() && *n >= k.len() && !replaced(dir, &k))
             })
             .map(|(dir, _)| dir)
             .collect();

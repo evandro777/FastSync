@@ -1,6 +1,7 @@
 //! rclone as the transport and login layer: `rclone rcd` on localhost, driven over HTTP/JSON. The sync decisions are
 //! ours; rclone only logs in, lists, copies and deletes.
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -45,27 +46,125 @@ pub struct Rclone {
     login_job: std::sync::Mutex<Option<i64>>,
 }
 
+/// The Flatpak with the user's opt-in (`flatpak override --talk-name=org.freedesktop.Flatpak`): the bundled rclone
+/// runs outside the sandbox, the only way it can mount.
+pub struct Host {
+    rclone: PathBuf,
+    /// The host's FUSE unmount helper.
+    pub fusermount: String,
+}
+
+/// The bundled rclone's host path, when `/.flatpak-info` says the sandbox may start host commands.
+fn host_from_info(info: &str) -> Option<PathBuf> {
+    let (mut section, mut allowed, mut app) = ("", false, None);
+    for line in info.lines() {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[Session Bus Policy]" {
+            allowed |= line == "org.freedesktop.Flatpak=talk";
+        } else if section == "[Instance]"
+            && let Some(p) = line.strip_prefix("app-path=")
+        {
+            app = Some(Path::new(p).join("bin/rclone"));
+        }
+    }
+    app.filter(|_| allowed)
+}
+
+fn flatpak_info_rclone() -> Option<PathBuf> {
+    host_from_info(&std::fs::read_to_string("/.flatpak-info").ok()?)
+}
+
+/// Whether the user granted the permission, even if `host` then found that mounting cannot work.
+pub fn host_allowed() -> bool {
+    flatpak_info_rclone().is_some()
+}
+
+/// `None` outside the Flatpak, without the permission, or when the host cannot run rclone or has no FUSE: then
+/// everything stays in the sandbox, so a half-working permission never stops syncing. Probed once.
+pub fn host() -> Option<&'static Host> {
+    static HOST: std::sync::OnceLock<Option<Host>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        // shortcut: a background `flatpak update` removes this deploy's path, so a later `revive` fails until
+        // FastSync is restarted; resolve the `active` deploy if that happens in practice.
+        let rclone = flatpak_info_rclone()?;
+        let out = Command::new("flatpak-spawn")
+            .args(["--host", "sh", "-c"])
+            .arg(r#""$0" version >/dev/null && { command -v fusermount3 || command -v fusermount; }"#)
+            .arg(&rclone)
+            .stderr(Stdio::inherit())
+            .output()
+            .ok()?;
+        let fusermount = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !out.status.success() || fusermount.is_empty() {
+            eprintln!("host access is allowed, but the host cannot run rclone or has no fusermount: not mounting");
+            return None;
+        }
+        Some(Host { rclone, fusermount })
+    })
+    .as_ref()
+}
+
+/// Run by `sh` on the host with rclone as `$0`. `$$` stays rclone's pid after `exec`; fd 3 is needed because a
+/// background job's stdin is otherwise `/dev/null`.
+const HOST_RCD: &str = r#"IFS= read -r p || exit 1
+exec 3<&0
+{ read -r _; kill $$; } <&3 >/dev/null 2>&1 &
+export RCLONE_RC_USER=fastsync RCLONE_RC_PASS="$p"
+exec "$0" "$@" 3<&-"#;
+
+/// The `rclone` command, with the password in its environment: argv is readable by every local user in
+/// /proc/<pid>/cmdline. On the host the password goes through stdin, as `--env=` would put it in argv.
+/// The same pipe is the host rclone's lifeline: nothing else tells it that this app was killed, so it is held open
+/// in the `Child`, and its end (`wait`, drop, or the app dying) makes a watcher terminate rclone.
+fn rcd_command(host: Option<&Host>, pass: &str) -> Command {
+    let Some(host) = host else {
+        let mut cmd = Command::new(binary());
+        cmd.env("RCLONE_RC_USER", "fastsync")
+            .env("RCLONE_RC_PASS", pass)
+            .stdin(Stdio::null());
+        return cmd;
+    };
+    let mut cmd = Command::new("flatpak-spawn");
+    // `--watch-bus`: the host rclone dies if flatpak-spawn does.
+    cmd.args(["--host", "--watch-bus", "sh", "-c"])
+        .arg(HOST_RCD)
+        .arg(&host.rclone)
+        .stdin(Stdio::piped());
+    // The sandbox's cache, so the VFS cache is the same folder with and without the permission.
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+        cmd.arg("--cache-dir").arg(Path::new(&cache).join("rclone"));
+    }
+    cmd
+}
+
 /// Starts `rclone rcd` on `127.0.0.1:port`.
 fn spawn_rcd(config: &Path, port: u16, pass: &str) -> Result<Child> {
-    let mut cmd = Command::new(binary());
-    // The password goes through the environment: argv is readable by every local user in /proc/<pid>/cmdline.
-    // (If rclone ignored these, `config/*` calls would be refused as unauthenticated, not silently open.)
-    cmd.env("RCLONE_RC_USER", "fastsync")
-        .env("RCLONE_RC_PASS", pass)
-        .args(["rcd", "--rc-addr", &format!("127.0.0.1:{port}")])
+    let host = host();
+    // (If rclone ignored the environment, `config/*` calls would be refused as unauthenticated, not silently open.)
+    let mut cmd = rcd_command(host, pass);
+    cmd.args(["rcd", "--rc-addr", &format!("127.0.0.1:{port}")])
         .arg("--config")
         .arg(config)
         .args(["--log-level", if crate::debug::enabled() { "INFO" } else { "ERROR" }])
         // UTC like `debug::stamp`, which copies this shape, so the two logs read as one (rclone's default is local).
         .args(["--log-format", "date,time,UTC"])
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if crate::debug::enabled() {
             Stdio::inherit()
         } else {
             Stdio::null()
         });
-    cmd.spawn().map_err(|e| format!("cannot start rclone: {e}"))
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start rclone: {e}"))?;
+    // Only piped for the host, and left open (see `rcd_command`).
+    if let Some(stdin) = child.stdin.as_mut()
+        && let Err(e) = writeln!(stdin, "{pass}")
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("cannot start rclone: {e}"));
+    }
+    Ok(child)
 }
 
 /// `rclone` from `$FASTSYNC_RCLONE` (a dev override), else from `PATH` (the Flatpak puts it in /app/bin).
@@ -83,6 +182,16 @@ fn fs_at(fs: &str, p: &str) -> String {
     } else {
         format!("{fs}/{p}")
     }
+}
+
+/// `vfs/stats`' waiting uploads. An answer without them is an error, never "nothing waiting".
+fn pending(v: &Value) -> Result<u64> {
+    let count = |k: &str| {
+        v["diskCache"][k]
+            .as_u64()
+            .ok_or_else(|| format!("vfs/stats: no diskCache.{k}"))
+    };
+    Ok(count("uploadsInProgress")? + count("uploadsQueued")?)
 }
 
 fn quota(v: &Value) -> Option<(u64, Option<u64>)> {
@@ -157,7 +266,9 @@ impl Rclone {
                 .post("core/pid", &json!({}), None)
                 .and_then(|mut r| r.body_mut().read_json::<Value>().map_err(|e| e.to_string()))
             {
-                Ok(v) if v["pid"].as_u64() == Some(ours) => return Ok(()),
+                // shortcut: on the host rclone's pid is not our child's (flatpak-spawn), so the password alone is
+                // trusted there; ask the host for the pid if that matters.
+                Ok(v) if v["pid"].as_u64() == Some(ours) || (host().is_some() && v["pid"].is_u64()) => return Ok(()),
                 Ok(_) => return Err("another program answers on rclone's port".into()),
                 Err(_) => {}
             }
@@ -259,8 +370,20 @@ impl Rclone {
                 | "config/get"
                 | "config/delete"
                 | "fscache/clear"
+                | "mount/unmount"
+                | "mount/listmounts"
+                | "vfs/stats"
+                | "vfs/queue"
+                | "config/paths"
         );
-        let mut resp = self.send_within(method, &body, quick.then_some(QUICK_CALL))?;
+        // Shorter for a mount: some providers are asked while mounting, and Quit waits for a mount under way (at
+        // login the network may be missing for a while).
+        let limit = if method == "mount/mount" {
+            Some(Duration::from_secs(30))
+        } else {
+            quick.then_some(QUICK_CALL)
+        };
+        let mut resp = self.send_within(method, &body, limit)?;
         let ok = resp.status().is_success();
         let v: Value = resp
             .body_mut()
@@ -424,6 +547,65 @@ impl Rclone {
             .filter(|u| !u.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| "operations/publiclink: no link returned".to_owned())
+    }
+
+    /// Mounts `fs` on the empty folder `dir` (FUSE). Writes are cached on disk and uploaded in the background.
+    /// What was read stays on disk (file managers read files again on every visit, for icons and previews), up to a
+    /// size. `follows_changes`: the provider tells rclone what changed (asked every minute), so a folder listing can
+    /// be kept long instead of rclone's 5 minutes.
+    pub fn mount(&self, fs: &str, dir: &Path, read_only: bool, follows_changes: bool) -> Result<()> {
+        let opt = json!({
+            "CacheMode": "full",
+            "CacheMaxSize": "2G",
+            "CacheMaxAge": "168h",
+            "DirCacheTime": if follows_changes { "1h" } else { "5m" },
+            "ReadOnly": read_only,
+        });
+        self.call("mount/mount", json!({"fs": fs, "mountPoint": dir, "vfsOpt": opt}))?;
+        Ok(())
+    }
+
+    pub fn unmount(&self, dir: &str) -> Result<()> {
+        self.call("mount/unmount", json!({"mountPoint": dir}))?;
+        Ok(())
+    }
+
+    /// `(fs, folder)` of every mount of this rclone.
+    pub fn list_mounts(&self) -> Result<Vec<(String, String)>> {
+        let v = self.call("mount/listmounts", json!({}))?;
+        let text = |m: &Value, k: &str| m[k].as_str().unwrap_or_default().to_owned();
+        let mounts = v["mountPoints"].as_array().into_iter().flatten();
+        Ok(mounts.map(|m| (text(m, "Fs"), text(m, "MountPoint"))).collect())
+    }
+
+    /// `(file, upload attempts so far)` of a mounted `fs`'s files waiting to reach the cloud; 0 attempts while one is
+    /// under way, which may well succeed. The reason of a failed attempt is only in rclone's log, which does not say
+    /// which mount it is about.
+    pub fn upload_queue(&self, fs: &str) -> Result<Vec<(String, u64)>> {
+        let v = self.call("vfs/queue", json!({"fs": fs}))?;
+        let files = v["queue"].as_array().into_iter().flatten();
+        Ok(files
+            .map(|f| {
+                let name = f["name"].as_str().unwrap_or_default().to_owned();
+                let uploading = f["uploading"].as_bool().unwrap_or(false);
+                (name, f["tries"].as_u64().filter(|_| !uploading).unwrap_or(0))
+            })
+            .collect())
+    }
+
+    /// Files of a mounted `fs` still waiting to reach the cloud. rclone only resumes them if the same remote is
+    /// mounted again, so nothing may unmount while this is not zero.
+    pub fn pending_uploads(&self, fs: &str) -> Result<u64> {
+        pending(&self.call("vfs/stats", json!({"fs": fs}))?)
+    }
+
+    /// Where this rclone keeps its caches (the mounts' files are below `vfs` and `vfsMeta`).
+    pub fn cache_dir(&self) -> Result<PathBuf> {
+        let v = self.call("config/paths", json!({}))?;
+        v["cache"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| "config/paths: no cache folder".to_owned())
     }
 
     /// A call that can block for minutes (the login waits for the browser), run as an rclone job so `cancel_login`
@@ -1258,6 +1440,31 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_rclone_only_with_the_permission() {
+        // The shape of a real `/.flatpak-info`.
+        let info = "[Application]\nname=a.b.C\n\n[Instance]\napp-path=/var/lib/flatpak/app/a.b.C/files\n\n\
+                    [Session Bus Policy]\norg.freedesktop.Notifications=talk\norg.freedesktop.Flatpak=talk\n";
+        assert_eq!(
+            host_from_info(info),
+            Some(PathBuf::from("/var/lib/flatpak/app/a.b.C/files/bin/rclone"))
+        );
+        assert_eq!(host_from_info(&info.replace("Flatpak=talk", "Flatpak=none")), None);
+        assert_eq!(
+            host_from_info(&info.replace("org.freedesktop.Flatpak=talk\n", "")),
+            None
+        );
+        assert_eq!(host_from_info(&info.replace("app-path=", "other=")), None);
+    }
+
+    #[test]
+    fn an_upload_count_that_cannot_be_read_is_an_error() {
+        let both = json!({"diskCache": {"uploadsInProgress": 1, "uploadsQueued": 2}});
+        assert_eq!(pending(&both), Ok(3));
+        assert!(pending(&json!({})).is_err());
+        assert!(pending(&json!({"diskCache": {"uploadsInProgress": 0}})).is_err());
+    }
 
     #[test]
     fn a_rclone_that_died_is_started_again_and_a_closed_one_stays_down() {

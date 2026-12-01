@@ -17,15 +17,16 @@ Page: <https://evandro777.github.io/FastSync/>
 
 > [!WARNING]
 > This is an early version. It works, but it is not yet polished and may have bugs. Please back up your files before using it.
-> MEGA is not fully supported yet: it lacks a lot of features, and might have a lot of problems. Use it at your own risk.
+> **Dropbox is the stable part:** it is used daily, and small problems are fixed one by one.
+> **Experimental, off by default** (turn on **Preferences → Experimental features** to add them): the **Google Drive**, **OneDrive** and **MEGA** accounts, and the cloud mode (**Online only** and **Browse cloud**). The cloud mode is very experimental and may be removed. MEGA lacks a lot of features and might have a lot of problems. Use them at your own risk. Accounts you already have keep working with the option off.
 > Never sync the same local folder with FastSync and another sync client at the same time (the official Dropbox or Google Drive client, Maestral, Insync...). Two clients fighting over one folder can duplicate or delete files.
 > Network drives and some external drives are not tested. File changes there may not be seen at once (the folder watcher can miss them, so FastSync falls back to a check every 2 minutes), and slow or dropped mounts look like deleted files to a sync. Keep your synced folder on a local disk.
 
 ## Why FastSync
 
-- **One app for four clouds.** Dropbox, Google Drive, OneDrive and MEGA, several accounts at once, each with its own local folder.
+- **One app for four clouds.** Dropbox, Google Drive, OneDrive and MEGA (all but Dropbox are [experimental](#disclaimer)), several accounts at once, each with its own local folder.
 - **Light and fast.** Software renderer, no GL, no async runtime: about 27 MB of RAM. Local edits are seen at once (inotify) and cloud edits come from the service's change feed, so the whole cloud is not listed again.
-- **Never loses your files.** Deletes go to `.fastsync/trash`, downloads are written to a temp file and renamed, and a **delete guard** stops any run that would remove more than half of your files (or every file of a folder that is still there but emptied, as an unmounted drive would be) until you answer on the card. A folder you delete yourself, or that is deleted or renamed in the cloud, goes through without a question.
+- **Never loses your files.** Deletes go to `.fastsync/trash`, downloads are written to a temp file and renamed, and a **delete guard** stops any run that would remove more than half of your files (or every file of a folder that is still there but emptied, as an unmounted drive would be) until you answer on the card. A folder you delete yourself or replace with a new one while FastSync is running (a fresh `.git`, say), or that is deleted or renamed in the cloud, is not asked about as an emptied folder (the half rule still applies). **Delete them** covers the files the card was about; other deletes found since are judged by the same two rules.
 - **Real two-way sync, offline.** Everything stays on disk. A conflict keeps both copies, and renames, moves and copies are done in the cloud instead of being sent again.
 - **Selective sync, download-only mode and ignore rules** (`rules.fastsyncignore`, gitignore syntax, shared by all your computers).
 - **Your own client ID**, so you do not depend on rclone's shared one and its rate limits ([how to](docs/OWN-CLIENT-ID.md)).
@@ -103,6 +104,30 @@ sudo chmod +x ~/Downloads/FastSync-<version>-x86_64.AppImage
 It uses the fontconfig, xkbcommon and X11 libraries already on your system, and it needs `rclone` installed. Use the official build from [rclone.org](https://rclone.org/install/): Debian and Ubuntu's `apt` package is old and leaves out some services (MEGA, for one). The Flatpak bundles the official one.
 
 The AppImage does not update itself, but it has update information built in, so a tool such as [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`appimageupdatetool FastSync-*.AppImage`), [Gear Lever](https://github.com/mijorus/gearlever) or [AppManager](https://github.com/kem-a/AppManager) downloads only the changed parts of the next release.
+
+## Browse cloud (view on demand)
+
+> [!WARNING]
+> **Very experimental, and may be removed.** Turn on **Preferences → Experimental features** to get **Browse cloud** and the **Online only** mode.
+
+The card's ⋯ menu has **Browse cloud**: it mounts the whole cloud of that account in your home folder (for example `~/Dropbox (cloud)`) and opens it. Files are downloaded only when something reads them, including folders you unchecked. While it is mounted the card says **Mounted**: unmount it with **Unmount cloud** in the ⋯ menu, or by quitting FastSync. A mounted cloud folder is mounted again the next time FastSync starts (turn on Start at login to have it after a reboot), until you unmount it yourself. An online-only card always says **Mounted** or **Not mounted**, has a plug button that mounts or unmounts it, and its folder button mounts and opens it.
+
+- **Online only:** when adding an account, set **Mode** to *Online only* to browse that cloud without syncing it. There is no local folder and nothing is synced. **Mount folder** sets where its cloud appears, and under what name (`~/<Provider> (cloud)` is filled in, numbered if taken). It must be empty or new, outside synced folders and other mount folders, can be changed in Edit, and is removed on unmount if empty. The mode cannot be changed later: remove the account and add it again. Its **Access** is *Read-only* unless you choose *Read and write*, and can be changed in Edit.
+- Needs FUSE (`fusermount3`). **In the Flatpak it is off** until you allow it (below).
+- **Allowing it in the Flatpak (optional):** the sandbox cannot mount, so FastSync needs permission to run its bundled rclone outside it. Run this and restart FastSync (quit it from the tray, then open it again):
+
+  ```bash
+  flatpak override --user --talk-name=org.freedesktop.Flatpak io.github.evandro777.FastSync
+  ```
+
+  Your system also needs `fusermount3`; if the options still do not show up, `flatpak run io.github.evandro777.FastSync` in a terminal says why.
+
+  **This effectively removes the sandbox:** the permission lets FastSync run any program as you. Everything else works without it. To take it back, run the same command with `--no-talk-name` instead of `--talk-name` and restart: the mount options disappear and nothing is deleted. In the Flatpak the cache below is `~/.var/app/io.github.evandro777.FastSync/cache/rclone`.
+- It is read-write for a synced account and **talks to the cloud directly**: a delete there removes the file from the cloud. FastSync's trash and delete guard do not cover it; only the provider's own trash does. A download-only account, and an online-only one set to *Read-only*, are mounted read-only.
+- What you save there is uploaded in the background. Quit waits for those uploads; choosing Quit again closes at once. Logging out or shutting down does not wait. In both cases what is left is sent the next time that cloud folder is mounted, which happens by itself at the next start unless you had unmounted it.
+- On a read-write mount the card shows how many files are **waiting to upload**. If one keeps failing, the card names it and you get a notification; rclone keeps retrying. The reason is not shown: start FastSync with `--debug` to read it in the terminal.
+- Thumbnailers and file indexers that walk your home folder may download files from it.
+- **Cache:** what you open is kept on disk in `~/.cache/rclone` (up to about 2 GB, dropped after a week unused), so it is not downloaded twice. Removing the account deletes it, unless a file saved there never reached the cloud: then it stays and you get a notification. Folder listings are kept for an hour on Dropbox and Google Drive, which report changes, and for 5 minutes elsewhere.
 
 ## Desktop Integration (optional)
 

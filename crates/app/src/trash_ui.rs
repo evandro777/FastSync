@@ -9,12 +9,22 @@ pub(crate) static TRASH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// `Settings`. Set at start-up and whenever Settings changes it.
 pub(crate) static TRASH_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(90);
 
+/// The accounts' local folders. An online-only account has none: its empty path would mean the working directory.
+fn synced_folders() -> Vec<String> {
+    let s = state();
+    s.accounts
+        .iter()
+        .filter(|a| a.has_folder())
+        .map(|a| a.local.clone())
+        .collect()
+}
+
 /// Deletes the trash batches older than the limit in every account's folder. Errors only go to stderr: what stays is
 /// tried again on the next pass.
 pub(crate) fn purge_all() {
     let days = TRASH_DAYS.load(std::sync::atomic::Ordering::SeqCst);
     // The lock is not held while the disk is busy.
-    let roots: Vec<String> = state().accounts.iter().map(|a| a.local.clone()).collect();
+    let roots = synced_folders();
     for root in roots {
         if let Err(e) = purge_trash(Path::new(&root), days) {
             eprintln!("cannot clean the trash of {root}: {e}");
@@ -45,7 +55,7 @@ pub(crate) fn trash_job(ui: &Main, empty: bool) {
     ui.set_trash_error("".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let roots: Vec<String> = state().accounts.iter().map(|a| a.local.clone()).collect();
+        let roots = synced_folders();
         let mut error = String::new();
         let (mut files, mut bytes) = (0, 0);
         for root in &roots {

@@ -1,5 +1,5 @@
 //! The delete guard through a real runner: a mass deletion stops and holds the account (also across a restart) until
-//! the user answers Restore or Delete; Delete never approves more than the count the card showed. Uses rclone's
+//! the user answers Restore or Delete; Delete does not approve a mass delete found after the card. Uses rclone's
 //! `alias` backend as the cloud; skipped when rclone is not installed. Its own test binary: it sets `XDG_DATA_HOME`
 //! for the whole process.
 use std::{
@@ -11,6 +11,7 @@ use std::{
 
 use fastsync_core::{
     accounts::Account,
+    db::read_log,
     rclone::{Rclone, available},
     runner::{Decision, Status, spawn},
 };
@@ -120,13 +121,14 @@ fn a_stopped_account_waits_for_restore_or_delete_across_restarts() {
     assert_eq!(count(&local), 13);
     assert_eq!(count(&remote), 13);
 
-    // Delete: the count the card showed is a cap. Two more files gone meanwhile stop it again, with the new count.
+    // Delete: all 5 files left go meanwhile, so it stops again with the new count.
     remove(0..8);
     wait_for(&rx, "the second stop", |s| matches!(s, Status::Stopped(8, ..)));
-    remove(8..10);
+    remove(8..12);
+    fs::remove_file(local.join("new.txt")).unwrap();
     runner.resolve(Decision::Delete);
     wait_for(&rx, "the bigger plan to stop again", |s| {
-        matches!(s, Status::Stopped(10, ..))
+        matches!(s, Status::Stopped(13, ..))
     });
     assert_eq!(
         count(&remote),
@@ -135,7 +137,11 @@ fn a_stopped_account_waits_for_restore_or_delete_across_restarts() {
     );
     runner.resolve(Decision::Delete);
     wait_for(&rx, "the confirmed run to finish", |s| matches!(s, Status::Idle(_)));
-    assert_eq!(count(&remote), 3);
+    assert_eq!(count(&remote), 0);
+    // Both stops came from runs of paths: neither answer needed a full scan.
+    let log = read_log(&base.join("data/FastSync/accounts/a1/state.db"), 100).unwrap();
+    assert!(log.iter().any(|e| e.kind == "stopped"));
+    assert!(log.iter().all(|e| e.path != "full:delete"), "{log:?}");
 
     runner.stop_and_wait();
     let _ = fs::remove_dir_all(&base);

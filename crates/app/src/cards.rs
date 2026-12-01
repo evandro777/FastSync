@@ -55,9 +55,13 @@ pub(crate) fn live(st: Option<&Status>) -> (i32, String, i32, i32, String) {
 }
 
 pub(crate) fn overall(s: &State) -> Overall {
-    let states: Vec<i32> = s.accounts.iter().map(|a| row_state(a, s.status.get(&a.id)).0).collect();
-    if states.is_empty() {
+    // Online-only accounts sync nothing, so they have no state to show.
+    let synced = s.accounts.iter().filter(|a| !a.online_only);
+    let states: Vec<i32> = synced.map(|a| row_state(a, s.status.get(&a.id)).0).collect();
+    if s.accounts.is_empty() {
         Overall::None
+    } else if states.is_empty() {
+        Overall::Idle
     } else if states.contains(&3) {
         Overall::Error
     } else if states.contains(&4) {
@@ -82,8 +86,12 @@ pub(crate) fn quota_level(percent: i32) -> i32 {
 
 /// Rebuilds the list from the shared state. UI thread only.
 pub(crate) fn refresh(ui: &Main) {
+    // What the kernel says is mounted: a remembered flag would miss an unmount from outside or a restarted rclone.
+    // The mount folder itself is never touched here: a hung one would hang the window.
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let (rows, missing, overall, tray, roots) = {
         let s = state();
+        let home = home();
         let rows: Vec<AccountRow> = s
             .accounts
             .iter()
@@ -94,6 +102,8 @@ pub(crate) fn refresh(ui: &Main) {
                 } else {
                     Default::default()
                 };
+                let uploads = s.uploads.get(&a.id).cloned().unwrap_or_default();
+                let (upload_failed, upload_tries) = uploads.failing.unwrap_or_default();
                 // No line unless the service gave a limit.
                 let (quota_used, quota_total, quota_percent) = match s.quota.get(&a.id) {
                     // Floored: "100 %" only when really full. `total` is never 0 (`rclone::quota`).
@@ -116,7 +126,21 @@ pub(crate) fn refresh(ui: &Main) {
                     speed: speed.as_str().into(),
                     id: a.id.as_str().into(),
                     provider: accounts::provider_name(&a.kind).into(),
-                    folder: a.local.as_str().into(),
+                    // An online-only card names where its cloud opens.
+                    folder: if a.online_only {
+                        accounts::mount_point(&s.accounts, &a.id, &home)
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            .as_str()
+                            .into()
+                    } else {
+                        a.local.as_str().into()
+                    },
+                    online_only: a.online_only,
+                    mounted: !accounts::mounted_at(&mounts, &a.id).is_empty(),
+                    uploads: uploads.waiting as i32,
+                    upload_failed: upload_failed.as_str().into(),
+                    upload_tries: upload_tries as i32,
                     state,
                     detail: detail.as_str().into(),
                     deletes,
@@ -128,6 +152,7 @@ pub(crate) fn refresh(ui: &Main) {
         let folders: Vec<(String, String)> = s
             .accounts
             .iter()
+            .filter(|a| a.has_folder())
             .map(|a| (accounts::provider_name(&a.kind).to_string(), a.local.clone()))
             .collect();
         let roots: Vec<String> = folders.iter().map(|f| f.1.clone()).collect();

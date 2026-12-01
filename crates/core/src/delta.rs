@@ -527,10 +527,7 @@ pub struct Impact {
     pub dir_gone: Vec<String>,
 }
 
-/// True when `p` is `q` or lies inside it.
-fn within(p: &str, q: &str) -> bool {
-    p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('/'))
-}
+use crate::engine::is_within as within;
 
 /// True when rclone keeps the file name `name` of a `kind` account under another spelling than the service sends it
 /// (rclone's name encoding: OneDrive `10:30.txt` is stored as `10：30.txt`, Drive `a/b` as `a／b`). The feed reports the
