@@ -27,6 +27,23 @@
     <launchable type="desktop-id">io.github.evandro777.FastSync.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="0.4.0" date="2026-12-01">
+            <description>
+                <p>Add Browse cloud and Online only mode behind Experimental feature</p>
+                <ul>
+                    <li>Browse cloud: mount an account's cloud on demand (FUSE via rclone), with upload tracking, mount/unmount buttons and remount at start</li>
+                    <li>Online-only accounts: browse the cloud without a local folder</li>
+                    <li>Flatpak: mounting works only with an opt-in host permission</li>
+                    <li>New "Experimental features" setting (off by default) hides adding Drive, OneDrive, MEGA, Online only and Browse cloud</li>
+                    <li>Delete safety: one-call folder delete only on Dropbox and MEGA;</li>
+                    <li>A folder replaced by a new one no longer counts as "wiped"</li>
+                    <li>Refactor the runner loop into a Worker struct</li>
+                    <li>Tests, pt_BR strings, snapshot pages, README and docs updated</li>
+                    <li>Reindent the metainfo XML (whitespace only)</li>
+                    <li>Fix for emblem not showing when copying a folder and renaming it</li>
+                </ul>
+            </description>
+        </release>
         <release version="0.3.2" date="2026-11-24">
             <description>
                 <p>Folder lock, exact delete approval, async Nemo emblems</p>

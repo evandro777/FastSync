@@ -132,6 +132,17 @@ mod tests {
         dir.join(format!("{app}.sock"))
     }
 
+    /// The file a crashed run leaves behind.
+    fn make_stale(path: &Path) {
+        drop(UnixListener::bind(path).unwrap());
+        // A process another test is spawning holds a copy of the listener until it execs: wait for it to let go.
+        let end = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(path).is_ok() {
+            assert!(Instant::now() < end, "the dropped listener is still accepting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn second_listener_is_refused_and_commands_reach_the_first() {
         let path = temp_socket("busy");
@@ -147,7 +158,7 @@ mod tests {
     #[test]
     fn simultaneous_starts_after_a_crash_leave_one_live_instance() {
         let path = temp_socket("race");
-        drop(UnixListener::bind(&path).unwrap()); // stale file
+        make_stale(&path);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let starts: Vec<_> = (0..8)
             .map(|_| {
@@ -178,7 +189,7 @@ mod tests {
     #[test]
     fn stale_socket_file_is_replaced() {
         let path = temp_socket("stale");
-        drop(UnixListener::bind(&path).unwrap()); // a crashed run leaves the file behind
+        make_stale(&path);
         assert!(!send_to(&path, "show"), "nobody listens on a stale socket");
         let (tx, rx) = mpsc::channel();
         listen_at(&path, move |c| tx.send(c).unwrap()).unwrap();
