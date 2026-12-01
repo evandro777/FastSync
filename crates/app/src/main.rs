@@ -921,6 +921,11 @@ fn main() {
         Ok("settings") => ui.set_settings_open(true),
         Ok("about") => ui.set_about_open(true),
         Ok("empty-trash") => ui.set_trash_confirm_open(true),
+        Ok("full-scan") => {
+            ui.set_full_scan_name("Google Drive".into());
+            ui.set_full_scan_folder("/home/user/GoogleDrive".into());
+            ui.set_full_scan_open(true);
+        }
         Ok("add") => ui.set_add_open(true),
         Ok("add-own") => {
             ui.set_add_own_client(true);
@@ -1015,6 +1020,11 @@ fn main() {
     // `--hidden` (the login entry): stay in the tray, but never hide the only way in.
     if !(has_tray && std::env::args().any(|a| a == "--hidden")) {
         ui.show().unwrap();
+        // winit's X11 focus request does nothing until the window is mapped, which it is not right after `show()`.
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
+            weak.upgrade().iter().for_each(|ui| instance::raise(ui.window()));
+        });
     }
     slint::run_event_loop_until_quit().unwrap();
     // Normal exit only; the snapshot script kills the app, so fixtures never overwrite the real file.

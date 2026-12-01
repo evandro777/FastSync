@@ -77,7 +77,8 @@ export global Tr {
         if code == "reset" { return @tr("first check or the cloud's change list restarted"); }
         if code == "feed" { return @tr("a folder changed in the cloud"); }
         if code == "tick" { return @tr("scheduled"); }
-        if code == "now" { return @tr("Sync now"); }
+        if code == "now" { return @tr("Force full scan"); }
+        if code == "wake" { return @tr("the computer woke from sleep"); }
         if code == "decision" { return @tr("your answer to a stopped sync"); }
         if code == "delete" { return @tr("you chose Delete them on a stopped sync"); }
         if code == "restore" { return @tr("you chose Restore on a stopped sync"); }
@@ -467,6 +468,30 @@ component EmptyTrashDialog inherits Dialog {
         alignment: end;
         Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
         DangerButton { text: @tr("Delete"); clicked => { root.confirm(); } }
+    }
+}
+
+// A full scan is harmless but slow, so it says so first.
+component FullScanDialog inherits Dialog {
+    in property <string> name;
+    in property <string> folder;
+    callback confirm();
+
+    Text { text: @tr("Force full scan"); font-size: Family.page-title; font-weight: Family.page-weight; }
+    VerticalLayout {
+        spacing: Family.gap-s;
+        Text { text: root.name; font-weight: Family.section-weight; overflow: elide; }
+        Text { text: root.folder; color: Family.muted; font-size: Family.caption; overflow: elide; }
+    }
+    SelectableText {
+        text: @tr("FastSync compares every file on this computer with the cloud. On a large account this can take several minutes. It is harmless: it only syncs what a normal sync would.");
+        avail: root.text-avail;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button { text: @tr("Cancel"); clicked => { root.dismiss(); } }
+        Button { text: @tr("Scan now"); primary: true; clicked => { root.confirm(); } }
     }
 }
 
@@ -1138,7 +1163,7 @@ component AccountCard inherits Rectangle {
     // First child, so the card's content is drawn over it; a right click on the card opens the same menu.
     menu-area := ContextMenuArea {
         Menu {
-            if !root.acct.online-only: MenuItem { title: @tr("Sync now"); activated => { root.sync-now(); } }
+            if !root.acct.online-only: MenuItem { title: @tr("Force full scan…"); activated => { root.sync-now(); } }
             MenuItem { title: @tr("Open in browser"); activated => { root.open-web(); } }
             // An online-only card has this as its button.
             if root.can-mount && !root.acct.online-only: MenuItem { title: @tr("Browse cloud"); activated => { root.browse-cloud(); } }
@@ -1399,6 +1424,11 @@ export component Main inherits Window {
     in-out property <string> remove-name;
     in-out property <string> remove-folder;
     in-out property <bool> remove-online-only;
+    // The account whose full scan waits for a confirmation.
+    in-out property <bool> full-scan-open: false;
+    in-out property <string> full-scan-id;
+    in-out property <string> full-scan-name;
+    in-out property <string> full-scan-folder;
     // The share link dialog (file manager action).
     in-out property <bool> share-open: false;
     in property <string> share-name;
@@ -1544,7 +1574,12 @@ export component Main inherits Window {
                     padding-right: Family.gap-m;
                     for a in root.accounts: AccountCard {
                         acct: a;
-                        sync-now => { root.sync-now(a.id); }
+                        sync-now => {
+                            root.full-scan-id = a.id;
+                            root.full-scan-name = a.provider;
+                            root.full-scan-folder = a.folder;
+                            root.full-scan-open = true;
+                        }
                         accept-deletes => { root.accept-deletes(a.id); }
                         restore-files => { root.restore-files(a.id); }
                         toggle-pause => { root.toggle-pause(a.id); }
@@ -1691,6 +1726,21 @@ export component Main inherits Window {
         }
         dismiss => {
             root.remove-open = false;
+            main-keys.focus();
+        }
+    }
+    if root.full-scan-open: FullScanDialog {
+        width: root.width;
+        height: root.height;
+        name: root.full-scan-name;
+        folder: root.full-scan-folder;
+        confirm => {
+            root.full-scan-open = false;
+            root.sync-now(root.full-scan-id);
+            main-keys.focus();
+        }
+        dismiss => {
+            root.full-scan-open = false;
             main-keys.focus();
         }
     }

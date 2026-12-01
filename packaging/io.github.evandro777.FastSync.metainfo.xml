@@ -27,6 +27,15 @@
     <launchable type="desktop-id">io.github.evandro777.FastSync.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="0.4.1" date="2026-12-01">
+            <description>
+                <ul>
+                    <li>Force poll update when wakening from suspend/hibernation</li>
+                    <li>Warns about the time on full scans</li>
+                    <li>Make active window on opening</li>
+                </ul>
+            </description>
+        </release>
         <release version="0.4.0" date="2026-12-01">
             <description>
                 <p>Add Browse cloud and Online only mode behind Experimental feature</p>

@@ -308,6 +308,14 @@ msgid "scheduled"
 msgstr "agendada"
 
 msgctxt "Tr"
+msgid "Force full scan"
+msgstr "Forçar verificação completa"
+
+msgctxt "Tr"
+msgid "the computer woke from sleep"
+msgstr "o computador voltou da suspensão"
+
+msgctxt "Tr"
 msgid "your answer to a stopped sync"
 msgstr "sua resposta a uma sincronização parada"
 
@@ -508,8 +516,8 @@ msgid "Pause"
 msgstr "Pausar"
 
 msgctxt "AccountCard"
-msgid "Sync now"
-msgstr "Sincronizar agora"
+msgid "Force full scan…"
+msgstr "Forçar verificação completa…"
 
 msgctxt "AccountCard"
 msgid "Open folder"
@@ -906,6 +914,22 @@ msgstr "Cancelar"
 msgctxt "EmptyTrashDialog"
 msgid "Delete"
 msgstr "Apagar"
+
+msgctxt "FullScanDialog"
+msgid "Force full scan"
+msgstr "Forçar verificação completa"
+
+msgctxt "FullScanDialog"
+msgid "FastSync compares every file on this computer with the cloud. On a large account this can take several minutes. It is harmless: it only syncs what a normal sync would."
+msgstr "O FastSync compara todos os arquivos deste computador com a nuvem. Em uma conta grande, isso pode levar vários minutos. Não há risco: ele só sincroniza o que uma sincronização normal faria."
+
+msgctxt "FullScanDialog"
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgctxt "FullScanDialog"
+msgid "Scan now"
+msgstr "Verificar agora"
 
 msgctxt "SettingsDialog"
 msgid "About"

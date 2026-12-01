@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -64,6 +64,8 @@ enum Event {
     Tick,
     /// The user pressed "Sync now".
     SyncNow,
+    /// The computer woke from suspend (`wake_watch`).
+    Woke,
     /// The user's answer to a stopped run.
     Resolve(Decision),
     Pause(bool),
@@ -139,6 +141,11 @@ impl Runner {
     /// The user's answer to `Status::Stopped`: the only way to sync again after the delete guard tripped.
     pub fn resolve(&self, d: Decision) {
         let _ = self.tx.send(Event::Resolve(d));
+    }
+    /// What a wake from suspend does (see `wake_watch`), for the tests.
+    #[doc(hidden)]
+    pub fn woke(&self) {
+        let _ = self.tx.send(Event::Woke);
     }
     /// A plain full comparison (the tray's "Sync now" for every account at once); held accounts ignore it.
     pub fn rescan(&self) {
@@ -527,7 +534,7 @@ pub fn spawn_with<R: Remote + 'static>(
 pub fn spawn_feed(
     acct: Account,
     rc: Arc<Rclone>,
-    make_feed: impl FnOnce(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>> + Send + 'static,
+    make_feed: impl Fn(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>> + Send + 'static,
     on_status: impl Fn(Status) + Send + Sync + 'static,
     on_conflicts: impl Fn(usize, String) + Send + Sync + 'static,
 ) -> Runner {
@@ -538,7 +545,7 @@ fn spawn_with_feed<R: Remote + 'static>(
     acct: Account,
     rc: Arc<Rclone>,
     make_remote: impl FnOnce(&Account, &Arc<Rclone>) -> R + Send + 'static,
-    make_feed: impl FnOnce(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>> + Send + 'static,
+    make_feed: impl Fn(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>> + Send + 'static,
     on_status: impl Fn(Status) + Send + Sync + 'static,
     on_conflicts: impl Fn(usize, String) + Send + Sync + 'static,
 ) -> Runner {
@@ -644,7 +651,7 @@ fn work<R: Remote + 'static>(
     acct: Account,
     rc: Arc<Rclone>,
     make_remote: impl FnOnce(&Account, &Arc<Rclone>) -> R,
-    make_feed: impl FnOnce(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>>,
+    make_feed: impl Fn(&str, delta::Token) -> Option<Box<dyn delta::RemoteChanges>> + 'static,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     cancel: Arc<AtomicBool>,
@@ -751,28 +758,32 @@ fn work<R: Remote + 'static>(
     timer(tx.clone(), WALK_TICK, || Event::Walk);
 
     // Remote edits: the provider's feed, or a periodic full scan.
-    let kind = acct.kind.clone();
-    let id = acct.id.clone();
-    let token_rc = rc.clone();
-    let token: delta::Token = Box::new(move || token_rc.token(&id).map(|t| t.0));
+    let restart_feed: RestartFeed = {
+        let (kind, id, rc, tx, stop) = (acct.kind.clone(), acct.id.clone(), rc.clone(), tx.clone(), stop.clone());
+        // A new feed each time: its HTTP agent has no connection left over from before a suspend.
+        Box::new(move |cursor, need_root, woke| {
+            let (rc, id) = (rc.clone(), id.clone());
+            let feed = make_feed(&kind, Box::new(move || rc.token(&id).map(|t| t.0)))?;
+            let link = Arc::new(Feeding {
+                retired: AtomicBool::new(false),
+                cursor: Mutex::new(cursor),
+            });
+            poller(feed, link.clone(), tx.clone(), stop.clone(), need_root, woke);
+            Some(link)
+        })
+    };
+    let feeding = restart_feed(cursor.clone(), true, false);
+    let has_feed = feeding.is_some();
     // A feed with no saved cursor sends `Reset(first cursor)`, which makes the first full scan. Starting one on our own
     // too let the cursor arrive during it, and that late `Reset` ran a second scan right after (11 min on 100k files).
-    let mut waits_cursor = false;
-    let mut has_feed = false;
-    match make_feed(&kind, token) {
-        Some(feed) => {
-            has_feed = true;
-            waits_cursor = cursor.is_none();
-            poller(feed, cursor.clone(), tx.clone(), stop.clone());
-            if cursor.is_some() {
-                let _ = tx.send(Event::Walk);
-            }
-        }
-        None => {
-            timer(tx.clone(), SCAN_EVERY, || Event::Tick);
-            let _ = tx.send(Event::Full);
-        }
+    let waits_cursor = has_feed && cursor.is_none();
+    if !has_feed {
+        timer(tx.clone(), SCAN_EVERY, || Event::Tick);
+        let _ = tx.send(Event::Full);
+    } else if cursor.is_some() {
+        let _ = tx.send(Event::Walk);
     }
+    wake_watch(tx.clone(), stop.clone());
 
     let paused = acct.paused || claim_error.is_some();
     let held = Held::load(&engine.db);
@@ -825,6 +836,8 @@ fn work<R: Remote + 'static>(
         excluded_key,
         excluded_pending: excluded_changed,
         has_feed,
+        feeding,
+        restart_feed,
         waits_cursor,
         watching_ok,
         last_walk: None,
@@ -913,6 +926,9 @@ struct Worker<R: Remote> {
     excluded_key: String,
     excluded_pending: bool,
     has_feed: bool,
+    /// The running poller (`None` without a feed), and how to start its successor.
+    feeding: Option<Arc<Feeding>>,
+    restart_feed: RestartFeed,
     /// No saved cursor yet: the feed's first `Reset` is the start-up scan.
     waits_cursor: bool,
     watching_ok: bool,
@@ -980,6 +996,22 @@ impl<R: Remote> Worker<R> {
                 self.new_cursor = Some(cur);
             }
             Event::Root(id) => self.root_id = id,
+            Event::Woke => match self.feeding.clone() {
+                // No feed to ask what changed (MEGA): the scan the timer would start later, now.
+                None => {
+                    self.engine.remote.forget_listed(None);
+                    mark(&mut self.full, &mut self.why, "wake");
+                }
+                Some(old) => {
+                    let cursor = old.cursor.lock().map(|c| c.clone()).unwrap_or_default();
+                    // Without a cursor yet the old poller is still asking for the first one: leave it to it.
+                    if cursor.is_some() {
+                        crate::debug::log(|| "feed     woke from sleep: polling again".into());
+                        old.retired.store(true, Ordering::Relaxed);
+                        self.feeding = (self.restart_feed)(cursor, self.root_id.is_none(), true);
+                    }
+                }
+            },
             Event::Walk => {
                 // inotify covers the tree, so the walk is only a safety net, with its own (longer) interval.
                 let covered = self.watching_ok && !WATCH_LIMIT_HIT.load(Ordering::Relaxed);
@@ -1674,19 +1706,76 @@ fn respell_dropbox(db: &Db, paths: &mut Vec<String>) {
     paths.dedup();
 }
 
-/// Runs the provider's feed: long polls (Dropbox) or polls every 30 s, and hands the changes to the worker.
-fn poller(mut feed: Box<dyn delta::RemoteChanges>, cursor: Option<String>, tx: Sender<Event>, stop: Arc<AtomicBool>) {
+/// How often `wake_watch` looks at the clocks, and how far the wall clock must run ahead to mean "it slept".
+const WAKE_CHECK: Duration = Duration::from_secs(20);
+const SLEPT: Duration = Duration::from_secs(60);
+
+/// On Linux `Instant` stops during a suspend and `SystemTime` does not. A clock set forward looks the same, which
+/// costs one extra poll.
+fn slept(wall: Duration, running: Duration) -> bool {
+    wall > running + SLEPT
+}
+
+/// Sends `Woke` after a suspend: the connection a long poll waits on is then dead, and it would take up to its
+/// timeout to notice.
+fn wake_watch(tx: Sender<Event>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let (wall, running) = (SystemTime::now(), Instant::now());
+            std::thread::sleep(WAKE_CHECK);
+            if slept(wall.elapsed().unwrap_or_default(), running.elapsed()) && tx.send(Event::Woke).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Starts a poller: `(cursor, need_root, woke)`. `None` for a provider without a feed.
+type RestartFeed = Box<dyn Fn(Option<String>, bool, bool) -> Option<Arc<Feeding>>>;
+
+/// What the worker shares with one poller.
+struct Feeding {
+    /// Another poller took over: this one ends and says nothing more.
+    retired: AtomicBool,
+    /// The cursor the poller has reached, where its successor starts.
+    cursor: Mutex<Option<String>>,
+}
+
+/// After a wake the network takes a few seconds to come back: this many failed polls are retried quickly and quietly.
+const QUICK_TRIES: u32 = 6;
+
+/// `(wait, warn)` after failure number `n` (0 = the first). Exponential: 30 s, 60 s, ... 10 min, since quota errors
+/// (rclone's shared Google client id) get worse if every client keeps retrying at a fixed pace; never sooner than the
+/// service asked. Warns from the third failure in a row, not the first: a 429 or a network blip heals by itself, and
+/// shown on the card and logged as a problem it stayed for hours after it had.
+fn back_off(n: u32, quick: bool, asked: u64) -> (Duration, bool) {
+    match n.checked_sub(if quick { QUICK_TRIES } else { 0 }) {
+        None => (Duration::from_secs(asked.clamp(5, 600)), false),
+        Some(n) => (Duration::from_secs((30u64 << n.min(5)).max(asked).min(600)), n >= 2),
+    }
+}
+
+/// Runs the provider's feed: long polls (Dropbox) or polls every 30 s, and hands the changes to the worker.
+/// `woke`: it replaces a poller after a suspend.
+fn poller(
+    mut feed: Box<dyn delta::RemoteChanges>,
+    link: Arc<Feeding>,
+    tx: Sender<Event>,
+    stop: Arc<AtomicBool>,
+    need_root: bool,
+    woke: bool,
+) {
+    std::thread::spawn(move || {
+        let over = || stop.load(Ordering::Relaxed) || link.retired.load(Ordering::Relaxed);
         let sleep = |d: Duration| {
             let end = Instant::now() + d;
-            while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+            while Instant::now() < end && !over() {
                 std::thread::sleep(Duration::from_millis(500).min(d));
             }
         };
         // Drive and OneDrive report parents by id: the id of the cloud's root tells the synced tree's files apart.
-        // Same back-off and warning rule as the poll below: started offline, a Warn every 30 s filled the log.
         let mut root_failures = 0u32;
-        while !stop.load(Ordering::Relaxed) {
+        while need_root && !over() {
             match feed.root_id() {
                 Ok(id) => {
                     let _ = tx.send(Event::Root(id));
@@ -1694,18 +1783,21 @@ fn poller(mut feed: Box<dyn delta::RemoteChanges>, cursor: Option<String>, tx: S
                 }
                 Err(e) => {
                     let asked = delta::retry_hint(&e).unwrap_or_default().as_secs();
-                    if root_failures >= 2 {
+                    let (wait, warn) = back_off(root_failures, woke, asked);
+                    if warn && !over() {
                         let _ = tx.send(Event::Warn(e));
                     }
-                    sleep(Duration::from_secs((30u64 << root_failures.min(5)).max(asked).min(600)));
+                    sleep(wait);
                     root_failures += 1;
                 }
             }
         }
-        let mut cursor = cursor;
+        let mut cursor = link.cursor.lock().map(|c| c.clone()).unwrap_or_default();
         // Consecutive failures so far (`None` = the last step worked).
         let mut failures: Option<u32> = None;
-        while !stop.load(Ordering::Relaxed) {
+        // The old poller may have left an error on the card: the first success clears it.
+        let mut announce = woke;
+        while !over() {
             let step = match &cursor {
                 // No cursor yet: take one *before* the first full scan, so nothing that changes during it is missed.
                 None => feed.start().map(|c| {
@@ -1723,33 +1815,36 @@ fn poller(mut feed: Box<dyn delta::RemoteChanges>, cursor: Option<String>, tx: S
                     }),
                 }),
             };
+            // The answer of a poll that was waiting while it was replaced.
+            if over() {
+                return;
+            }
             match step {
                 Ok(ev) => {
                     // Back after an error: the card still shows the old message. The cursor did not move while the
                     // feed failed, so nothing was missed and no scan is needed (a listing of the whole cloud takes
                     // minutes after any network blip): a local walk is enough to clear the message.
-                    let ev = ev.or_else(|| failures.take().map(|_| Event::Recovered));
-                    failures = None;
-                    if let Some(ev) = ev
+                    let healed = failures.take().is_some() | std::mem::take(&mut announce);
+                    if let Some(ev) = ev.or_else(|| healed.then_some(Event::Recovered))
                         && tx.send(ev).is_err()
                     {
                         return;
+                    }
+                    // Only now: a successor must not start past changes that never reached the worker.
+                    if let Ok(mut c) = link.cursor.lock() {
+                        c.clone_from(&cursor);
                     }
                     sleep(feed.idle());
                 }
                 Err(e) => {
                     let n = failures.map_or(0, |n: u32| n + 1);
                     failures = Some(n);
-                    // The third failure in a row, not the first: a 429 or a network blip is the service asking us to
-                    // wait, and the back-off below already does. Shown on the card and logged as a problem, it stayed
-                    // for hours after it had healed.
-                    // Exponential: 30 s, 60 s, ... 10 min. Quota errors (rclone's shared Google client id) get
-                    // worse if every client keeps retrying at a fixed pace. Never sooner than the service asked.
                     let asked = delta::retry_hint(&e).unwrap_or_default().as_secs();
-                    if n >= 2 {
+                    let (wait, warn) = back_off(n, woke && announce, asked);
+                    if warn {
                         let _ = tx.send(Event::Warn(e));
                     }
-                    sleep(Duration::from_secs((30u64 << n.min(5)).max(asked).min(600)));
+                    sleep(wait);
                 }
             }
         }
@@ -1759,6 +1854,31 @@ fn poller(mut feed: Box<dyn delta::RemoteChanges>, cursor: Option<String>, tx: S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_wall_clock_far_ahead_means_it_slept() {
+        let s = Duration::from_secs;
+        assert!(slept(s(3600), s(20)));
+        assert!(!slept(s(20), s(20)), "a normal wait");
+        assert!(!slept(s(50), s(20)), "a small clock correction");
+        assert!(!slept(s(0), s(20)), "a clock set back");
+    }
+
+    #[test]
+    fn after_a_wake_the_first_failures_are_retried_quickly_and_quietly() {
+        let s = Duration::from_secs;
+        assert_eq!(back_off(0, true, 0), (s(5), false));
+        assert_eq!(back_off(QUICK_TRIES - 1, true, 0), (s(5), false));
+        assert_eq!(back_off(QUICK_TRIES, true, 0), (s(30), false));
+        assert_eq!(back_off(QUICK_TRIES + 2, true, 0), (s(120), true));
+        assert_eq!(
+            back_off(0, true, 90),
+            (s(90), false),
+            "never sooner than the service asked"
+        );
+        assert_eq!(back_off(0, false, 0), (s(30), false));
+        assert_eq!(back_off(9, false, 0), (s(600), true));
+    }
 
     #[test]
     fn a_second_worker_on_the_same_folder_is_refused_until_the_first_lets_go() {
