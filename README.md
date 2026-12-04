@@ -16,8 +16,7 @@ Page: <https://evandro777.github.io/FastSync/>
 ## Disclaimer
 
 > [!WARNING]
-> This is an early version. It works, but it is not yet polished and may have bugs. Please back up your files before using it.
-> **Dropbox is the stable part:** it is used daily, and small problems are fixed one by one.
+> **Version 1.0 is stable for Dropbox**, which is used daily (tested on Linux Mint Cinnamon). Software can still have bugs: keep a backup of your files.
 > **Experimental, off by default** (turn on **Preferences → Experimental features** to add them): the **Google Drive**, **OneDrive** and **MEGA** accounts, and the cloud mode (**Online only** and **Browse cloud**). The cloud mode is very experimental and may be removed. MEGA lacks a lot of features and might have a lot of problems. Use them at your own risk. Accounts you already have keep working with the option off.
 > Never sync the same local folder with FastSync and another sync client at the same time (the official Dropbox or Google Drive client, Maestral, Insync...). Two clients fighting over one folder can duplicate or delete files.
 > Network drives and some external drives are not tested. File changes there may not be seen at once (the folder watcher can miss them, so FastSync falls back to a check every 2 minutes), and slow or dropped mounts look like deleted files to a sync. Keep your synced folder on a local disk.
@@ -56,7 +55,7 @@ The full list, with every rule and edge case, is in [docs/FEATURES.md](docs/FEAT
 | Open source                                         | ✅ GPL-3.0 | ❌                     | ✅ GPL-3.0 | ❌         | ✅ MIT           |
 | Price                                               | Free       | Free tier              | Free       | Paid       | Free             |
 
-This is a rough guide from each project's public documentation and may be out of date: check before you decide. FastSync is young and mostly tested by hand; see the disclaimer above.
+This is a rough guide from each project's public documentation and may be out of date: check before you decide. FastSync is a young project; see the disclaimer above.
 
 **A drawback: no block-level sync.** The official Dropbox client sends only the changed blocks of a file, which is faster when a big file changes a little (a large database, a VM image, a long document). FastSync, through rclone, sends the whole file again. To make up for it, it works hard not to transfer anything it does not need: a file that is already identical is adopted, not sent or downloaded again (size, time and hash are checked first), and renames, moves and copies are done inside the cloud (a server-side move or copy) or on your disk (a local copy), instead of a new upload or download.
 

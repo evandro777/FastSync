@@ -27,6 +27,17 @@
     <launchable type="desktop-id">io.github.evandro777.FastSync.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="1.0.0" date="2026-12-04">
+            <description>
+                <ul>
+                    <li>First stable release for Dropbox; Google Drive, OneDrive, MEGA and the cloud mode stay experimental</li>
+                    <li>New preference: simultaneous transfers (1 to 16)</li>
+                    <li>Faster checks around each upload</li>
+                    <li>Remembers the window position and maximized state</li>
+                    <li>Gear icon for Preferences and softer lines in light mode</li>
+                </ul>
+            </description>
+        </release>
         <release version="0.4.1" date="2026-12-01">
             <description>
                 <ul>
