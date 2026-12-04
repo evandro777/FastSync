@@ -1,4 +1,4 @@
-// Family kit v12: the small controls every Fast app draws the same way (see docs/UI-STYLE.md).
+// Family kit v13: the small controls every Fast app draws the same way (see docs/UI-STYLE.md).
 // Copied verbatim into every app, like family.slint. No strings live here: the caller passes every label, so the gettext
 // contexts do not change.
 import { Palette } from "std-widgets.slint";
@@ -12,7 +12,10 @@ export component TabItem inherits Rectangle {
     in property <bool> active;
     in property <int> count: 0;
     in property <bool> dot: false;
+    in property <color> dot-color: Family.info;
     callback clicked();
+    // The middle button released over the tab (a browser closes the tab with it).
+    callback middle-clicked();
     accessible-role: tab;
     accessible-label: root.title;
     accessible-item-selected: root.active;
@@ -40,7 +43,13 @@ export component TabItem inherits Rectangle {
             }
             return reject;
         }
-        touch := TouchArea { mouse-cursor: pointer; clicked => { fs.focus(); root.clicked(); } }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { fs.focus(); root.clicked(); }
+            pointer-event(e) => {
+                if e.button == PointerEventButton.middle && e.kind == PointerEventKind.up { root.middle-clicked(); }
+            }
+        }
     }
     HorizontalLayout {
         padding-left: 14px;
@@ -65,7 +74,7 @@ export component TabItem inherits Rectangle {
         }
         if root.dot: VerticalLayout {
             alignment: center;
-            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Family.info; }
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.dot-color; }
         }
     }
     Rectangle {
@@ -75,13 +84,13 @@ export component TabItem inherits Rectangle {
     }
 }
 
-// The row that holds `TabItem`s: 32 px, left-aligned, with a hairline under it. `end-space` leaves room for a ☰ drawn over the row.
+// The row that holds `TabItem`s: 32 px, left-aligned, with a hairline under it. `end-space` leaves room for the gear drawn over the row.
 export component TabBar inherits Rectangle {
     in property <length> end-space: 0px;
     // Between the children (tabs are usually one group; a row that also holds a checkbox and buttons sets it).
     in property <length> gap: 0px;
     height: 32px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Family.hairline; }
     HorizontalLayout {
         alignment: start;
         spacing: root.gap;
@@ -93,14 +102,16 @@ export component TabBar inherits Rectangle {
 // A borderless square button that holds a drawn icon (`@children`). Quiet until hovered.
 component GlyphButton inherits Rectangle {
     in property <string> label;
+    in property <bool> enabled: true;
     callback clicked();
     width: 28px;
     height: 28px;
     border-radius: Family.control-radius;
-    background: touch.has-hover ? Palette.foreground.with-alpha(0.1) : fs.has-focus ? Palette.foreground.with-alpha(0.06) : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    background: root.enabled && touch.has-hover ? Palette.foreground.with-alpha(0.1) : fs.has-focus ? Palette.foreground.with-alpha(0.06) : transparent;
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     // Reachable with Tab, pressed with Space or Enter, like the Fluent Button it replaces.
     if fs.has-focus: Rectangle {
         x: -2px;
@@ -112,6 +123,7 @@ component GlyphButton inherits Rectangle {
         border-radius: Family.control-radius + 2px;
     }
     fs := FocusScope {
+        enabled: root.enabled;
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " {
                 root.clicked();
@@ -119,7 +131,7 @@ component GlyphButton inherits Rectangle {
             }
             return reject;
         }
-        touch := TouchArea { mouse-cursor: pointer; clicked => { fs.focus(); root.clicked(); } }
+        touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { fs.focus(); root.clicked(); } }
     }
     @children
     // An icon alone does not say what it does: the label shows on hover. Last, so it is above the TouchArea: a
@@ -127,17 +139,19 @@ component GlyphButton inherits Rectangle {
     Tooltip { text: @markdown("\{root.label}"); }
 }
 
-// The burger that opens Preferences. Same size and look in every app.
+// The gear that opens Preferences. Same size and look in every app. The outline is Lucide's `settings` (ISC licence).
 export component MenuButton inherits GlyphButton {
     Path {
-        width: 14px;
-        height: 12px;
-        viewbox-width: 16;
-        viewbox-height: 14;
-        commands: "M 1 1 L 15 1 M 1 7 L 15 7 M 1 13 L 15 13";
+        width: 16px;
+        height: 16px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 12.22 2 h -0.44 a 2 2 0 0 0 -2 2 v 0.18 a 2 2 0 0 1 -1 1.73 l -0.43 0.25 a 2 2 0 0 1 -2 0 l -0.15 -0.08 a 2 2 0 0 0 -2.73 0.73 l -0.22 0.38 a 2 2 0 0 0 0.73 2.73 l 0.15 0.1 a 2 2 0 0 1 1 1.72 v 0.51 a 2 2 0 0 1 -1 1.74 l -0.15 0.09 a 2 2 0 0 0 -0.73 2.73 l 0.22 0.38 a 2 2 0 0 0 2.73 0.73 l 0.15 -0.08 a 2 2 0 0 1 2 0 l 0.43 0.25 a 2 2 0 0 1 1 1.73 V 20 a 2 2 0 0 0 2 2 h 0.44 a 2 2 0 0 0 2 -2 v -0.18 a 2 2 0 0 1 1 -1.73 l 0.43 -0.25 a 2 2 0 0 1 2 0 l 0.15 0.08 a 2 2 0 0 0 2.73 -0.73 l 0.22 -0.39 a 2 2 0 0 0 -0.73 -2.73 l -0.15 -0.08 a 2 2 0 0 1 -1 -1.74 v -0.5 a 2 2 0 0 1 1 -1.74 l 0.15 -0.09 a 2 2 0 0 0 0.73 -2.73 l -0.22 -0.38 a 2 2 0 0 0 -2.73 -0.73 l -0.15 0.08 a 2 2 0 0 1 -2 0 l -0.43 -0.25 a 2 2 0 0 1 -1 -1.73 V 4 a 2 2 0 0 0 -2 -2 z M 15 12 a 3 3 0 1 1 -6 0 a 3 3 0 1 1 6 0 z";
         stroke: Palette.foreground.with-alpha(0.85);
-        stroke-width: 2px;
+        stroke-width: 1.4px;
         stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
     }
 }
 
@@ -333,6 +347,20 @@ export component IconButton inherits Rectangle {
     Tooltip { text: @markdown("\{root.label}"); }
 }
 
+// A borderless button with an icon from a file that can be disabled.
+export component LabeledIconButton inherits GlyphButton {
+    in property <image> glyph;
+    width: Family.control-height;
+    height: Family.control-height;
+    Icon {
+        source: root.glyph;
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
 // Progress of a job, 0 to 1. Drawn by hand, in the info colour: Fluent's bar takes the accent, which is green on Mint
 // and reads as "done" next to a blue "Syncing…".
 export component ProgressBar inherits Rectangle {
@@ -352,7 +380,7 @@ export component ProgressBar inherits Rectangle {
 export component NeutralBadge inherits Rectangle {
     in property <string> text;
     border-width: 1px;
-    border-color: Palette.border;
+    border-color: Family.hairline;
     border-radius: Family.control-radius;
     HorizontalLayout {
         padding-left: 7px;

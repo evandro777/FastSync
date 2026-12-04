@@ -1,4 +1,4 @@
-// Family kit v12 (with about.slint and controls.slint): the colors, type scale and spacing shared by all Fast apps (see FastHello's
+// Family kit v14(with about.slint and controls.slint): the colors, type scale and spacing shared by all Fast apps (see FastHello's
 // docs/UI-STYLE.md).
 // Copied verbatim into every app. Do not edit it in one app only: change FastHello's copy, bump the version above
 // and copy it to the others.
@@ -21,6 +21,8 @@ export global Family {
     // an accent fill: a green accent next to green status colors reads as "success". The text keeps the foreground color.
     out property <color> selected: Palette.foreground.with-alpha(root.dark ? 0.14 : 0.09);
     out property <length> selected-bar: 3px;
+    // Dividers and the outlines of our cards. `Palette.border` is 8% white on dark but 45% black on light, a heavy grey.
+    out property <color> hairline: root.dark ? Palette.border : Palette.foreground.with-alpha(0.14);
     // HTTP method colors, one set per theme (the light ones are darker so they read on white).
     public pure function method-color(method: string) -> color {
         if method == "GET" { return root.success; }
@@ -30,8 +32,8 @@ export global Family {
         if method == "DELETE" { return root.danger; }
         return Palette.foreground;
     }
-    // The dim behind a dialog.
-    out property <color> scrim: #000000a0;
+    // The dim behind a dialog. Lighter on light: the dark one turns a white window into a grey slab.
+    out property <color> scrim: root.dark ? #000000a0 : #0000004d;
 
     // Type scale. Nothing else: a size that is not here does not exist in the family.
     out property <length> caption: 12px;

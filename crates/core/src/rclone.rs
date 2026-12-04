@@ -437,9 +437,19 @@ impl Rclone {
     }
 
     pub fn stat(&self, fs: &str, remote: &str) -> Result<Option<Item>> {
+        self.stat_opt(fs, remote, false)
+    }
+
+    /// `stat` for a file only: a folder (or nothing) at `remote` is `None`. rclone then skips the listing of the whole
+    /// parent folder it makes to look for a folder of that name, which for a new file in a big folder is the cost.
+    pub fn stat_file(&self, fs: &str, remote: &str) -> Result<Option<Item>> {
+        self.stat_opt(fs, remote, true)
+    }
+
+    fn stat_opt(&self, fs: &str, remote: &str, files_only: bool) -> Result<Option<Item>> {
         let v = self.call(
             "operations/stat",
-            json!({"fs": fs, "remote": remote, "opt": {"noMimeType": true, "showHash": true}}),
+            json!({"fs": fs, "remote": remote, "opt": {"noMimeType": true, "showHash": true, "filesOnly": files_only}}),
         )?;
         Ok(parse_item(&v["item"]))
     }
@@ -1095,6 +1105,9 @@ impl crate::engine::Remote for RcloneRemote {
     }
     fn stat(&self, rel: &str) -> Result<Option<Item>> {
         self.rc.stat(&self.fs, rel)
+    }
+    fn stat_file(&self, rel: &str) -> Result<Option<Item>> {
+        self.rc.stat_file(&self.fs, rel)
     }
     fn upload(&self, local_root: &Path, rel: &str) -> Result<()> {
         let copy = || {

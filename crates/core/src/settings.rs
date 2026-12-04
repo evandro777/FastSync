@@ -20,6 +20,10 @@ pub struct Settings {
     pub theme: String,
     pub width: u32,
     pub height: u32,
+    /// Top-left of the normal (not maximized) window; `None` lets the window manager choose.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub maximized: bool,
     /// Status badge on each account's local folder in the file manager.
     pub file_emblems: bool,
     /// Items older than this many days are deleted from each account's `.fastsync/trash`; 0 keeps them forever.
@@ -28,6 +32,9 @@ pub struct Settings {
     pub walk_minutes: u32,
     /// The same check's interval when the folder cannot be watched (no watch left, or inotify failed).
     pub walk_fallback_minutes: u32,
+    /// Uploads and downloads at once (1 to `MAX_TRANSFERS`); more is faster for many small files until the service
+    /// starts refusing.
+    pub transfers: u32,
     /// Offers what is little tested when adding: Google Drive, OneDrive, MEGA and the cloud mounts.
     pub experimental: bool,
 }
@@ -44,10 +51,14 @@ impl Default for Settings {
             theme: String::new(),
             width: 600,
             height: 520,
+            x: None,
+            y: None,
+            maximized: false,
             file_emblems: true,
             trash_days: 90,
             walk_minutes: 5,
             walk_fallback_minutes: 2,
+            transfers: 4,
             experimental: false,
         }
     }
@@ -87,6 +98,7 @@ impl Settings {
         self.trash_days = self.trash_days.min(MAX_TRASH_DAYS);
         self.walk_minutes = self.walk_minutes.clamp(1, MAX_WALK_MINUTES);
         self.walk_fallback_minutes = self.walk_fallback_minutes.clamp(1, MAX_WALK_MINUTES);
+        self.transfers = self.transfers.clamp(1, crate::engine::MAX_TRANSFERS);
     }
 
     /// Atomic write so a crash can never leave a half-written file. Failures are reported on stderr;
@@ -138,6 +150,17 @@ mod tests {
     }
 
     #[test]
+    fn transfers_default_to_four_and_are_clamped() {
+        assert_eq!(toml::from_str::<Settings>("width = 700").unwrap().transfers, 4);
+        let mut s = toml::from_str::<Settings>("transfers = 0").unwrap();
+        s.normalize();
+        assert_eq!(s.transfers, 1);
+        let mut s = toml::from_str::<Settings>("transfers = 999").unwrap();
+        s.normalize();
+        assert_eq!(s.transfers, crate::engine::MAX_TRANSFERS);
+    }
+
+    #[test]
     fn invalid_file_is_an_error_not_defaults() {
         assert!(parse("width = \"wide\"").is_err());
     }
@@ -156,10 +179,14 @@ mod tests {
             theme: "dark".into(),
             width: 700,
             height: 500,
+            x: None,
+            y: None,
+            maximized: false,
             file_emblems: false,
             trash_days: 30,
             walk_minutes: 15,
             walk_fallback_minutes: 1,
+            transfers: 8,
             experimental: true,
         };
         s.save_to(&dir).unwrap();
@@ -168,6 +195,7 @@ mod tests {
         assert!(loaded.experimental);
         assert_eq!(loaded.trash_days, 30);
         assert_eq!((loaded.walk_minutes, loaded.walk_fallback_minutes), (15, 1));
+        assert_eq!(loaded.transfers, 8);
         assert_eq!(
             (
                 loaded.language.as_str(),

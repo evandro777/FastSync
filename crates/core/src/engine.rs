@@ -8,7 +8,8 @@ use std::{
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+    time::Instant,
 };
 
 use crate::{
@@ -47,6 +48,11 @@ pub trait Remote: Send + Sync {
         Err("list_dir unsupported".into())
     }
     fn stat(&self, rel: &str) -> Result<Option<Item>>;
+    /// The file at `rel`, or `None` (also for a folder there). For the checks around one transfer, which only care about
+    /// files: a service may answer without listing the parent folder, which `stat` costs for a file that is not there.
+    fn stat_file(&self, rel: &str) -> Result<Option<Item>> {
+        self.stat(rel)
+    }
     fn upload(&self, local_root: &Path, rel: &str) -> Result<()>;
     /// Writes the remote file to exactly `dest` (a temp file; the engine moves it into place).
     fn download(&self, rel: &str, dest: &Path) -> Result<()>;
@@ -1760,7 +1766,7 @@ impl<R: Remote> Engine<R> {
             }
             match self.exec(&w, action, base) {
                 Ok(extra) => {
-                    log_done(&self.db, &w, action, &mut report);
+                    log_done(&self.db, &w, action, &mut report, "");
                     if action == Action::Adopt {
                         // No transfer, so nothing else tells the file manager that this file is now known.
                         if open_rows > 0 {
@@ -2061,13 +2067,14 @@ impl<R: Remote> Engine<R> {
         }
     }
 
-    /// The uploads and downloads of a run, `PARALLEL` at a time. Only the cloud calls and file moves run in the
+    /// The uploads and downloads of a run, `TRANSFERS` at a time. Only the cloud calls and file moves run in the
     /// workers; every DB write, log line and counter stays on this thread (the DB has a single connection).
     fn run_transfers(&mut self, jobs: Vec<(Work, Action)>, done: usize, total: usize, report: &mut Report) {
         if jobs.is_empty() {
             return;
         }
-        let workers = PARALLEL.min(jobs.len());
+        // Read per run, so a change in Settings counts from the next one.
+        let workers = (TRANSFERS.load(Relaxed).clamp(1, MAX_TRANSFERS) as usize).min(jobs.len());
         let files = &self.files;
         files.add_busy(jobs.iter().map(|(w, _)| w.path.clone()));
         let queue = std::sync::Mutex::new(VecDeque::from(jobs));
@@ -2099,21 +2106,21 @@ impl<R: Remote> Engine<R> {
                                 ..Default::default()
                             };
                         }
+                        let mut timing = String::new();
                         let result = match make_link(remote, root, download_only, &w, action) {
                             Ok(Some(done)) => Ok(done),
-                            Ok(None) => {
-                                transfer(remote, root, download_only, &w, action).map(|(b, id, h)| Done::Row(b, id, h))
-                            }
+                            Ok(None) => transfer(remote, root, download_only, &w, action, &mut timing)
+                                .map(|(b, id, h)| Done::Row(b, id, h)),
                             Err(e) => Err(e),
                         };
-                        if tx.send((w, action, result)).is_err() {
+                        if tx.send((w, action, result, timing)).is_err() {
                             break;
                         }
                     }
                 });
             }
             drop(tx);
-            for (w, action, result) in rx {
+            for (w, action, result, timing) in rx {
                 if matches!(&result, Err(e) if e == CHANGED) {
                     report.later.push(w.path.clone());
                     finished.fetch_add(1, Relaxed);
@@ -2139,7 +2146,7 @@ impl<R: Remote> Engine<R> {
                 });
                 match saved {
                     Ok(true) => {
-                        log_done(db, &w, action, report);
+                        log_done(db, &w, action, report, &timing);
                     }
                     Ok(false) => {}
                     Err(e) => log_failed(db, &w, &e, report),
@@ -2292,9 +2299,15 @@ fn sig_item(i: &Item) -> Sig {
     }
 }
 
-/// Uploads and downloads running at once. The cloud's per-call latency, not bandwidth, bounds a sync of many small
-/// files; four keeps well inside the providers' rate limits (rclone retries a 429 by itself).
+/// Listings and lookups running at once, and the default of `TRANSFERS`. The cloud's per-call latency, not
+/// bandwidth, bounds a sync of many small files; four keeps well inside the providers' rate limits (rclone retries a
+/// 429 by itself).
 pub(crate) const PARALLEL: usize = 4;
+
+/// Uploads and downloads of a run at once (Settings, default `PARALLEL`); listings and lookups keep `PARALLEL`.
+pub static TRANSFERS: AtomicU32 = AtomicU32::new(PARALLEL as u32);
+/// The most the setting may ask for: more only trips the providers' rate limits.
+pub const MAX_TRANSFERS: u32 = 16;
 
 /// Largest share (percent) of the known files one run may delete.
 const GUARD_PERCENT: usize = 50;
@@ -2313,7 +2326,7 @@ fn refuse(root: &Path, download_only: bool, path: &str, action: Action) -> Resul
 
 /// Errors unless the cloud copy still looks like `planned`, the one the run's plan was made from.
 fn cloud_unchanged<R: Remote>(remote: &R, path: &str, planned: &Item) -> Result<()> {
-    match remote.stat(path)? {
+    match remote.stat_file(path)? {
         Some(now) if sig_item(&now).same_as(&sig_item(planned)) => Ok(()),
         _ => Err("changed in the cloud, will retry".into()),
     }
@@ -2327,16 +2340,18 @@ fn transfer<R: Remote>(
     download_only: bool,
     w: &Work,
     action: Action,
+    timing: &mut String,
 ) -> Result<(Base, String, Hash)> {
     refuse(root, download_only, &w.path, action)?;
     match action {
         Action::Upload => {
             let l = w.local.ok_or("file vanished")?;
+            let started = Instant::now();
             // Overwriting a cloud copy: it must still be the one this run saw.
             match &w.remote {
                 Some(old) => cloud_unchanged(remote, &w.path, old)?,
                 // A new file: another device may have put one there since the listing (a first sync takes hours).
-                None if remote.stat(&w.path)?.is_some() => return Err("appeared in the cloud, will retry".into()),
+                None if remote.stat_file(&w.path)?.is_some() => return Err("appeared in the cloud, will retry".into()),
                 None => {}
             }
             // A local copy of a synced file: let the service copy it. Only a result whose hash is the proven one
@@ -2344,12 +2359,13 @@ fn transfer<R: Remote>(
             let copied = w.from.as_deref().and_then(|f| {
                 let want = f.remote.as_ref()?.hash.as_ref()?;
                 remote.copy(&f.path, &w.path).ok()?;
-                let got = remote.stat(&w.path).ok()??;
+                let got = remote.stat_file(&w.path).ok()??;
                 (got.size == l.size && got.hash.as_ref() == Some(want)).then_some(got)
             });
             let r = match copied {
                 Some(r) => r,
                 None => {
+                    let (check, sent) = (started.elapsed(), Instant::now());
                     if let Err(e) = remote.upload(root, &w.path) {
                         // A file saved while it uploads fails rclone's hash check ("corrupted on transfer") about
                         // bytes that were fine when read: not an error, the new version goes up on its own.
@@ -2359,8 +2375,17 @@ fn transfer<R: Remote>(
                             e
                         });
                     }
+                    let (upload, looked) = (sent.elapsed(), Instant::now());
                     // What the remote reports now is the base, so its own echo in a delta compares equal.
-                    remote.stat(&w.path)?.ok_or("uploaded file not found")?
+                    let r = remote.stat_file(&w.path)?.ok_or("uploaded file not found")?;
+                    // Where the time of a small file goes; kept in the log row (see `log_done`).
+                    *timing = format!(
+                        "check {} ms, upload {} ms, stat {} ms",
+                        check.as_millis(),
+                        upload.as_millis(),
+                        looked.elapsed().as_millis()
+                    );
+                    r
                 }
             };
             Ok((
@@ -2418,7 +2443,7 @@ fn transfer<R: Remote>(
             // with the old file itself, which is not "something that appeared". Another file under the new name is.
             let case_only = from.path.to_lowercase() == w.path.to_lowercase();
             // A move over an existing cloud file would replace it.
-            if let Some(found) = remote.stat(&w.path)?
+            if let Some(found) = remote.stat_file(&w.path)?
                 && !(case_only && is_old_file(&found, old, &w.path))
             {
                 return Err("appeared in the cloud, will retry".into());
@@ -2450,7 +2475,7 @@ fn transfer<R: Remote>(
                 remote.upload(root, &w.path)?;
                 remote.delete(&from.path)?;
             }
-            let r = remote.stat(&w.path)?.ok_or("moved file not found")?;
+            let r = remote.stat_file(&w.path)?.ok_or("moved file not found")?;
             Ok((
                 Base {
                     local: l,
@@ -2717,7 +2742,8 @@ fn copy_local(root: &Path, from: &Moved, tmp: &Path, mtime_ms: i64) -> Result<()
 }
 
 /// The activity-log row and the counter of an action that succeeded.
-fn log_done(db: &Db, w: &Work, action: Action, report: &mut Report) {
+/// `timing` is an upload's phase times: the message of its `up` row (the Activity page shows no message for it).
+fn log_done(db: &Db, w: &Work, action: Action, report: &mut Report, timing: &str) {
     let (log, size) = match action {
         Action::Upload => ("up", w.local.map(|s| s.size)),
         Action::Download => ("down", w.remote.as_ref().map(|r| r.size)),
@@ -2731,7 +2757,7 @@ fn log_done(db: &Db, w: &Work, action: Action, report: &mut Report) {
     if !log.is_empty() {
         // A move's message is where the file was.
         let from = w.from.as_ref().map_or("", |f| f.path.as_str());
-        db.log(log, &w.path, size, from);
+        db.log(log, &w.path, size, if from.is_empty() { timing } else { from });
     }
     if action == Action::Conflict {
         report.conflicts.push(w.path.clone());

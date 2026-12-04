@@ -872,6 +872,14 @@ msgid "Edits in your folders are seen at once; this full check catches any that 
 msgstr "As edições nas suas pastas são vistas na hora; esta verificação completa pega as que passaram despercebidas. Em pastas muito grandes, um tempo maior poupa disco e bateria."
 
 msgctxt "SettingsDialog"
+msgid "Simultaneous transfers"
+msgstr "Transferências simultâneas"
+
+msgctxt "SettingsDialog"
+msgid "Files sent or received at once. More is faster for many small files, until the service starts refusing requests; if syncs slow down or fail, lower it."
+msgstr "Arquivos enviados ou recebidos ao mesmo tempo. Mais é mais rápido para muitos arquivos pequenos, até o serviço começar a recusar pedidos; se as sincronizações ficarem lentas ou falharem, diminua."
+
+msgctxt "SettingsDialog"
 msgid "Fallback check (min)"
 msgstr "Verif. reserva (min)"
 

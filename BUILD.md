@@ -70,8 +70,10 @@ appimage/build.sh             # needs appimagetool on PATH; writes FastSync-<ver
 `$XDG_DATA_HOME/FastSync/settings.toml` (defaults to `~/.local/share/FastSync`; in the Flatpak under `~/.var/app/<app-id>/data/`):
 
 - `language`: `""` follows the system locale; otherwise a code such as `"pt_BR"`. The Language choice in the settings dialog offers `""`, `"en"` and `"pt_BR"`, applies at once and is saved at once.
-- `theme`: `""` follows the system light/dark mode; `"light"` or `"dark"` forces one. Set in the settings dialog (burger button), saved at once.
-- `width`, `height`: the window size, saved when the app exits.
+- `theme`: `""` follows the system light/dark mode; `"light"` or `"dark"` forces one. Set in the settings dialog (gear button), saved at once.
+- `width`, `height`, `x`, `y`, `maximized`: the window size, position and maximized state, saved when the app exits (a maximized window keeps the last normal size and position). The position is ignored on Wayland.
+
+- `transfers`: uploads and downloads at once, 1 to 16, default 4 (Preferences → Advanced → Simultaneous transfers; counts from the next run). More helps many small files until the service answers with rate limits. Each uploaded file's `up` row in the activity log (`state.db`, or the copied log) carries `check N ms, upload N ms, stat N ms`, to see where the time goes.
 
 Next to it:
 

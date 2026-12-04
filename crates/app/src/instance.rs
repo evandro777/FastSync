@@ -110,6 +110,40 @@ fn listen_at(path: &Path, on_command: impl Fn(String) + Send + 'static) -> std::
     Ok(())
 }
 
+/// Before the first `show()`: the saved size, position (`None` lets the window manager choose) and maximized state.
+/// shortcut: a position on a monitor that is gone goes to the WM as-is (most X11 WMs pull it back on screen);
+/// clamp to the monitors if one does not. Wayland has no window positions, so there it is ignored.
+#[allow(dead_code)]
+pub fn place(window: &slint::Window, size: (u32, u32), pos: Option<(i32, i32)>, maximized: bool) {
+    window.set_size(slint::LogicalSize::new(size.0 as f32, size.1 as f32));
+    if let Some((x, y)) = pos {
+        window.set_position(slint::PhysicalPosition::new(x, y));
+    }
+    window.set_maximized(maximized);
+}
+
+/// Size (logical) and position of the window as the user left it, or `None` while maximized or minimized
+/// (then the last normal geometry stays), and while hidden. Call before the window is hidden or closed.
+#[allow(dead_code)]
+pub fn normal_geometry(window: &slint::Window) -> Option<(u32, u32, i32, i32)> {
+    if !window.is_visible() || window.is_maximized() || window.is_minimized() {
+        return None;
+    }
+    let size = window.size().to_logical(window.scale_factor());
+    let pos = window.position();
+    Some((size.width.round() as u32, size.height.round() as u32, pos.x, pos.y))
+}
+
+/// After `show()`: make the window the active one. winit's X11 focus request does nothing until the window is
+/// mapped, which it is not right after `show()`, so ask once a moment later.
+#[allow(dead_code)]
+pub fn activate_when_mapped<T: slint::ComponentHandle + 'static>(ui: &T) {
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(200), move || {
+        weak.upgrade().iter().for_each(|ui| raise(ui.window()));
+    });
+}
+
 /// Brings a plain window back in front of the others: un-minimize, show, and ask the window manager for focus.
 /// The popups (FastClipboard, FastMoji) have their own focus handling and never call it.
 #[allow(dead_code)]

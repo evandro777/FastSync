@@ -1,6 +1,6 @@
 use fastsync_core::{
     accounts::{self, Account},
-    engine::{empty_trash, excluded, purge_trash, toggle_excluded, trash_usage},
+    engine::{self, empty_trash, excluded, purge_trash, toggle_excluded, trash_usage},
     rclone::{self, Rclone, exclusions, is_embedded_client},
     runner::{self, Runner, Status},
     settings::{MAX_TRASH_DAYS, MAX_WALK_MINUTES, Settings},
@@ -285,6 +285,8 @@ fn main() {
         TRASH_DAYS.store(s.trash_days, std::sync::atomic::Ordering::SeqCst);
         ui.set_walk_minutes(s.walk_minutes as i32);
         ui.set_walk_fallback_minutes(s.walk_fallback_minutes as i32);
+        ui.set_transfers(s.transfers as i32);
+        engine::TRANSFERS.store(s.transfers, std::sync::atomic::Ordering::Relaxed);
         runner::WALK_MINUTES.store(s.walk_minutes, std::sync::atomic::Ordering::Relaxed);
         runner::WALK_FALLBACK_MINUTES.store(s.walk_fallback_minutes, std::sync::atomic::Ordering::Relaxed);
     }
@@ -770,6 +772,18 @@ fn main() {
             }
         }
     });
+    ui.on_transfers_changed({
+        let settings = settings.clone();
+        move |n| {
+            let n = n.clamp(1, engine::MAX_TRANSFERS as i32) as u32;
+            let mut s = settings.borrow_mut();
+            if s.transfers != n {
+                s.transfers = n;
+                s.save();
+                engine::TRANSFERS.store(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
     ui.on_file_emblems_changed({
         let settings = settings.clone();
         move |on| {
@@ -998,8 +1012,7 @@ fn main() {
 
     {
         let s = settings.borrow();
-        ui.window()
-            .set_size(slint::LogicalSize::new(s.width as f32, s.height as f32));
+        instance::place(ui.window(), (s.width, s.height), s.x.zip(s.y), s.maximized);
     }
     // Closing the window hides it: syncing goes on and the tray brings it back. Without a tray there would be no way
     // back to a hidden window, so then it quits.
@@ -1020,11 +1033,7 @@ fn main() {
     // `--hidden` (the login entry): stay in the tray, but never hide the only way in.
     if !(has_tray && std::env::args().any(|a| a == "--hidden")) {
         ui.show().unwrap();
-        // winit's X11 focus request does nothing until the window is mapped, which it is not right after `show()`.
-        let weak = ui.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_millis(200), move || {
-            weak.upgrade().iter().for_each(|ui| instance::raise(ui.window()));
-        });
+        instance::activate_when_mapped(&ui);
     }
     slint::run_event_loop_until_quit().unwrap();
     // Normal exit only; the snapshot script kills the app, so fixtures never overwrite the real file.
@@ -1134,10 +1143,11 @@ fn toggle_all_paused(ui: &Main) {
 }
 
 fn save_size(ui: &Main, settings: &RefCell<Settings>) {
-    let size = ui.window().size().to_logical(ui.window().scale_factor());
     let mut settings = settings.borrow_mut();
-    settings.width = size.width.round() as u32;
-    settings.height = size.height.round() as u32;
+    settings.maximized = ui.window().is_maximized();
+    if let Some((w, h, x, y)) = instance::normal_geometry(ui.window()) {
+        (settings.width, settings.height, settings.x, settings.y) = (w, h, Some(x), Some(y));
+    }
     settings.theme = theme_name(ui.get_color_scheme_index()).into();
     settings.save();
 }

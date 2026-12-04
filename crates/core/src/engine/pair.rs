@@ -402,7 +402,7 @@ impl<R: Remote> Engine<R> {
                     remote: sig_item(it),
                 };
                 match self.db.set_hashed(&w.path, &base, &it.id, it.hash.as_ref()) {
-                    Ok(()) => log_done(&self.db, w, Action::Upload, report),
+                    Ok(()) => log_done(&self.db, w, Action::Upload, report, ""),
                     Err(e) => log_failed(&self.db, w, &e.to_string(), report),
                 }
                 finished.insert(i);

@@ -876,6 +876,23 @@ fn transfers_and_failures_leave_rows_in_the_activity_log() {
 }
 
 #[test]
+fn an_upload_logs_where_its_time_went() {
+    let mut f = Fixture::new("upload-timing");
+    // On disk, so the test can read the activity log back.
+    f.engine.db = Db::open(&f.base.join("state.db")).unwrap();
+    write(f.local("new.txt"), "data", 5000);
+    let r = f.engine.full_scan();
+    assert!(r.errors.is_empty(), "{r:?}");
+    let rows = crate::db::read_log(&f.base.join("state.db"), 10).unwrap();
+    let up = rows.iter().find(|r| r.kind == "up" && r.path == "new.txt").unwrap();
+    assert!(
+        up.msg.starts_with("check ") && up.msg.contains(" ms, upload ") && up.msg.ends_with(" ms"),
+        "{}",
+        up.msg
+    );
+}
+
+#[test]
 fn an_empty_cloud_file_left_by_an_interrupted_upload_is_filled_not_split_into_a_conflict() {
     let mut f = Fixture::new("empty-cloud");
     write(f.local("big.bin"), "the real data", 5000);
@@ -3028,7 +3045,15 @@ fn a_move_never_overwrites_a_file_changed_since_the_plan() {
             remote: None,
         })),
     };
-    let e = transfer(&f.engine.remote, &f.engine.root, false, &w, Action::MoveLocal).unwrap_err();
+    let e = transfer(
+        &f.engine.remote,
+        &f.engine.root,
+        false,
+        &w,
+        Action::MoveLocal,
+        &mut String::new(),
+    )
+    .unwrap_err();
     assert!(e.contains("changed locally"), "{e}");
     assert_eq!(fs::read_to_string(f.local("old.txt")).unwrap(), "edited!");
     assert!(!f.local("new.txt").exists());

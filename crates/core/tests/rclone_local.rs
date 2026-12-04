@@ -55,6 +55,11 @@ fn sync_through_rclone_both_ways() {
     assert_eq!(dir.len(), 1, "{dir:?}");
     assert_eq!(dir[0].path, "sub/down.txt");
     assert_eq!(Some(dir[0].clone()), engine.remote.stat("sub/down.txt").unwrap());
+    // `stat_file` (the checks around a transfer) sees a file like `stat`, and nothing for a folder or a missing name.
+    assert_eq!(Some(dir[0].clone()), engine.remote.stat_file("sub/down.txt").unwrap());
+    assert!(engine.remote.stat("sub").unwrap().is_some_and(|i| i.is_dir));
+    assert_eq!(engine.remote.stat_file("sub").unwrap(), None);
+    assert_eq!(engine.remote.stat_file("sub/nope.txt").unwrap(), None);
     assert!(
         engine.remote.list_dir("nope").is_err(),
         "a missing folder is an error, not an empty list"

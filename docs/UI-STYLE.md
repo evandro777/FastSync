@@ -8,7 +8,9 @@ All apps use Slint's built-in Fluent style with the software renderer, and take 
 
 ### Window
 
-- The menu button (`MenuButton` in `controls.slint`: a borderless 28 px ☰) sits at the top right of the window and opens Preferences. The one exception is an app with a left sidebar (FastCheckup, FastHello, FastApiClient): the button sits at the right end of the sidebar header, which is the top of the window.
+- The Preferences button (`MenuButton` in `controls.slint`: a borderless 28 px gear) sits at the top right of the window. An app with a menu bar (FastEdit) hides it while the bar is shown.
+- Our dividers and card outlines are `Family.hairline`, never `Palette.border`: that one is faint on dark but a heavy grey on light.
+- The one exception to the button's place is an app with a left sidebar (FastCheckup, FastHello, FastApiClient): the button sits at the right end of the sidebar header, which is the top of the window.
 - Quitting and About live in Preferences, and in the footer of apps that have one: Quit and About on the left, the main actions on the right. The main action is `primary`.
 - Esc closes the topmost dialog or overlay. A click outside a dialog closes it.
 - Dialogs are overlays inside the window, not extra windows (see `Dialog` in `main.slint`).
@@ -72,17 +74,17 @@ A big number or greeting that is the content of the page (the "Hello, Ana" demo)
 
 ### Tabs, selection and tables
 
-- **Page tabs are underlined** (`TabItem` in `controls.slint`: bold title, 2 px accent underline, a 1 px `Palette.border` line under the row). **Filters and modes are a segmented control** (FastCheckup's `FilterBar`). A filled `primary` button is never a tab: `primary` is for the one main action of a view.
+- **Page tabs are underlined** (`TabItem` in `controls.slint`: bold title, 2 px accent underline, a 1 px `Family.hairline` line under the row). **Filters and modes are a segmented control** (FastCheckup's `FilterBar`). A filled `primary` button is never a tab: `primary` is for the one main action of a view.
 - **The picked row is quiet**: `Family.selected` (a neutral foreground tint, 14 % in dark, 9 % in light: a green accent beside green status colours would read as "success") plus a `Family.selected-bar` wide accent bar on the left edge. The text keeps `Palette.foreground`. Never fill a row or a menu entry with `Palette.selection-background`.
-- Tables: a 1 px `Palette.border` under the header, rows of one fixed height, a hairline or a faint alternate tint between rows, numbers right-aligned. Editable cells stay `LineEdit`: it follows the caret in a long value and has the Cut/Copy/Paste menu, which a bare `TextInput` does not.
+- Tables: a 1 px `Family.hairline` under the header, rows of one fixed height, a hairline or a faint alternate tint between rows, numbers right-aligned. Editable cells stay `LineEdit`: it follows the caret in a long value and has the Cut/Copy/Paste menu, which a bare `TextInput` does not.
 - **Every tab row is a `TabBar` of `TabItem`s** (32 px, left-aligned, hairline under it), never Fluent's `TabWidget`, which stretches the tabs over the width. A tab darkens its text on hover (no pill: it would collide with the underline) and has a focus ring and is picked with Space or Enter. Pages under it stay alive and are only hidden with `visible`, so each keeps its scroll position.
 - **Icon-only buttons are `IconButton`** (`controls.slint`: 32 px, hover and pressed tints, focus ring, `danger` for a delete button; the caller passes the accessible `label`). **A row of actions shows at most three icon buttons; the rest go in a `more` (⋯) `IconButton` that opens a `ContextMenuArea` menu with `show(...)`, the destructive item last after a `MenuSeparator`** (FastSync's account card). **Progress is `ProgressBar`** (4 px, `Family.info` fill), never Fluent's `ProgressIndicator`, whose accent fill reads as "done" on a green accent. Secondary text (`Family.muted`) is 75 % of the foreground in dark, 70 % in light.
-- **Icon buttons show their `label` as a `Tooltip` on hover** (built into `IconButton` and the burger), so no icon is left unnamed. **The button that deletes or removes for good in a confirmation is a `DangerButton`** (red text and frame, `controls.slint`), never a plain `Button` that looks like Cancel and never `primary` (the accent can be green).
+- **Icon buttons show their `label` as a `Tooltip` on hover** (built into `IconButton` and the gear), so no icon is left unnamed. **The button that deletes or removes for good in a confirmation is a `DangerButton`** (red text and frame, `controls.slint`), never a plain `Button` that looks like Cancel and never `primary` (the accent can be green).
 - A badge is neutral (`NeutralBadge`: `Family.muted` text, 1 px border, no fill) unless it states a status (then a tinted chip). A source or a category is not a status.
 - **The accent marks "active".** The bar and underline of the open tab or nav item use `Palette.accent-background`; the label stays `Palette.foreground`. `Family.info` is for links only.
 - Filters and modes with up to four options use `FilterBar` (also a short interval list like 1/2/5 s). A longer list stays a `ComboBox`.
 - Search fields: `SearchBox` (`controls.slint`), the caller passes the placeholder. Esc clears it only when it holds text, so a popup can still close on Esc. A page that needs keys before the text field (Up/Down/Delete/Menu of a list) sets the `key` callback: it runs first, and `accept` stops the key there.
-- Dialog card: `Family.scrim` behind it, then a card with `Palette.background`, `Family.radius`, a 1 px `Palette.border`, padding 16 and a width of `min(Family.dialog-width, parent.width - 32px)`. Never `drop-shadow-*`: the software renderer ignores it, so the card would have no edge.
+- Dialog card: `Family.scrim` behind it, then a card with `Palette.background`, `Family.radius`, a 1 px `Family.hairline`, padding 16 and a width of `min(Family.dialog-width, parent.width - 32px)`. Never `drop-shadow-*`: the software renderer ignores it, so the card would have no edge.
 - **Controls in a row are `Family.control-height` (32 px)**: Fluent's Button, ComboBox, LineEdit and SpinBox already are, and `SearchBox` and `FilterBar` match them. A `VerticalLayout` inside a `ScrollView` has `alignment: start`, or a card taller than its rows stretches every row (FastClipboard's Preferences fields once grew to 36 px).
 
 ### Space and shape
