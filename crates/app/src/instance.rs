@@ -145,13 +145,57 @@ pub fn activate_when_mapped<T: slint::ComponentHandle + 'static>(ui: &T) {
 }
 
 /// Brings a plain window back in front of the others: un-minimize, show, and ask the window manager for focus.
+/// On X11 it also switches to the window's workspace (needs the `x11rb` crate).
 /// The popups (FastClipboard, FastMoji) have their own focus handling and never call it.
 #[allow(dead_code)]
 pub fn raise(window: &slint::Window) {
-    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    // A hidden window (in the tray) comes up where the user is, not on the workspace it was hidden on.
+    let was_shown = window.is_visible();
     window.set_minimized(false);
     let _ = window.show();
-    window.with_winit_window(|w| w.focus_window());
+    let x11 = window.with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    });
+    // winit asks as an ordinary application, which does nothing for a window on another workspace.
+    if x11.flatten().filter(|_| was_shown).and_then(activate_x11).is_none() {
+        window.with_winit_window(|w| w.focus_window());
+    }
+}
+
+/// Asks the window manager what a pager (`wmctrl -a`) asks: go to the window's workspace, then focus it.
+#[allow(dead_code)]
+fn activate_x11(window: u32) -> Option<()> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask},
+    };
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let atom = |name: &str| Some(conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom);
+    let ask = |target: u32, name: &str, value: u32| {
+        let event = ClientMessageEvent::new(32, target, atom(name)?, [value, 0, 0, 0, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        conn.send_event(false, root, mask, event).ok()?.check().ok()
+    };
+    let desktop = conn
+        .get_property(false, window, atom("_NET_WM_DESKTOP")?, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?
+        .value32()
+        .and_then(|mut v| v.next());
+    // u32::MAX: the window is on every workspace.
+    if let Some(desktop) = desktop.filter(|&d| d != u32::MAX) {
+        ask(root, "_NET_CURRENT_DESKTOP", desktop)?;
+    }
+    // 2: the request comes from a pager, which window managers obey.
+    ask(window, "_NET_ACTIVE_WINDOW", 2)
 }
 
 #[cfg(test)]
