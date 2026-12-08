@@ -287,6 +287,8 @@ fn main() {
         ui.set_walk_fallback_minutes(s.walk_fallback_minutes as i32);
         ui.set_transfers(s.transfers as i32);
         engine::TRANSFERS.store(s.transfers, std::sync::atomic::Ordering::Relaxed);
+        ui.set_exec_new(s.exec_new);
+        engine::EXEC_NEW.store(s.exec_new, std::sync::atomic::Ordering::Relaxed);
         runner::WALK_MINUTES.store(s.walk_minutes, std::sync::atomic::Ordering::Relaxed);
         runner::WALK_FALLBACK_MINUTES.store(s.walk_fallback_minutes, std::sync::atomic::Ordering::Relaxed);
     }
@@ -781,6 +783,17 @@ fn main() {
                 s.transfers = n;
                 s.save();
                 engine::TRANSFERS.store(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    ui.on_exec_new_changed({
+        let settings = settings.clone();
+        move |on| {
+            let mut s = settings.borrow_mut();
+            if s.exec_new != on {
+                s.exec_new = on;
+                s.save();
+                engine::EXEC_NEW.store(on, std::sync::atomic::Ordering::Relaxed);
             }
         }
     });

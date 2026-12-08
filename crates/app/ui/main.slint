@@ -250,6 +250,8 @@ component SettingsDialog inherits Dialog {
     in-out property <int> walk-fallback-minutes;
     // Uploads and downloads at once (settings.transfers).
     in-out property <int> transfers;
+    // `+x` for a newly downloaded script or binary (settings.exec_new).
+    in-out property <bool> exec-new;
     callback show-about();
     callback scan-trash();
     callback ask-empty-trash();
@@ -398,6 +400,17 @@ component SettingsDialog inherits Dialog {
                 }
                 HintText {
                     text: @tr("Files sent or received at once. More is faster for many small files, until the service starts refusing requests; if syncs slow down or fail, lower it.");
+                    avail: root.text-avail;
+                }
+            }
+            VerticalLayout {
+                spacing: Family.gap-s;
+                PrefRow {
+                    label: @tr("Make new scripts executable");
+                    CheckBox { checked <=> root.exec-new; }
+                }
+                HintText {
+                    text: @tr("A script or program downloaded for the first time (one that starts with #! or is a Linux binary, such as an AppImage) is made executable. Off by default: a file someone shares with you could then run with a double-click.");
                     avail: root.text-avail;
                 }
             }
@@ -1502,6 +1515,8 @@ export component Main inherits Window {
     callback walk-fallback-minutes-changed(int);
     callback transfers-changed(int);
     in-out property <int> transfers: 4;
+    callback exec-new-changed(bool);
+    in-out property <bool> exec-new: false;
     in-out property <int> walk-minutes: 5;
     in-out property <int> walk-fallback-minutes: 2;
     in-out property <bool> file-emblems: true;
@@ -1528,6 +1543,7 @@ export component Main inherits Window {
     changed walk-minutes => { root.walk-minutes-changed(root.walk-minutes); }
     changed walk-fallback-minutes => { root.walk-fallback-minutes-changed(root.walk-fallback-minutes); }
     changed transfers => { root.transfers-changed(root.transfers); }
+    changed exec-new => { root.exec-new-changed(root.exec-new); }
     changed add-kind => { root.add-kind-changed(root.add-kind); }
 
     // Keeps keyboard focus inside the page, so the dialogs' Esc handling and Tab trap work after they close.
@@ -1789,6 +1805,7 @@ export component Main inherits Window {
         walk-minutes <=> root.walk-minutes;
         walk-fallback-minutes <=> root.walk-fallback-minutes;
         transfers <=> root.transfers;
+        exec-new <=> root.exec-new;
         scan-trash => { root.scan-trash(); }
         ask-empty-trash => {
             root.settings-open = false;

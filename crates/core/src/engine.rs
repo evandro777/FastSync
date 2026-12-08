@@ -5,10 +5,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
-    io::ErrorKind,
-    os::unix::fs::MetadataExt,
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
     time::Instant,
 };
 
@@ -1700,6 +1700,21 @@ impl<R: Remote> Engine<R> {
                 });
             }
         }
+        // Renamed and edited in the cloud reads as a new file and a delete; the cloud id still names the old one, whose
+        // mode the new one takes. Read now, before the deletes move it away.
+        // shortcut: not kept for a retry, store modes in the DB if a failed download of a renamed script matters.
+        let carried: Vec<(String, fs::Permissions)> = plan
+            .iter()
+            .filter(|(w, a, _)| *a == Action::Download && w.local.is_none())
+            .filter_map(|(w, ..)| {
+                let old = self.db.path_of_id(&w.remote.as_ref()?.id).ok().flatten()?;
+                if old == w.path || under_symlink(&self.root, &old) {
+                    return None;
+                }
+                let m = fs::symlink_metadata(self.root.join(old)).ok()?;
+                m.is_file().then(|| (w.path.clone(), m.permissions()))
+            })
+            .collect();
         self.delete_dirs(&mut plan, &mut report);
         let mut plan: VecDeque<_> = plan.into();
         let (mut done, mut total) = (0, plan.len());
@@ -1796,6 +1811,13 @@ impl<R: Remote> Engine<R> {
         done += self.move_dirs(&mut transfers, (done, total), &mut report);
         done += self.copy_dirs(&mut transfers, (done, total), &mut report);
         self.run_transfers(transfers, done, total, &mut report);
+        for (path, mode) in carried {
+            // Only what this run synced: not a file the user made under that name after a failed download.
+            let synced = self.db.base(&path).ok().flatten();
+            if synced.is_some_and(|b| local_sig(&self.root, &path) == Some(b.local)) {
+                let _ = fs::set_permissions(self.root.join(path), mode);
+            }
+        }
         // After the files: a folder the user deleted is empty by now, and a new one may already exist from a move.
         self.run_dirs(dirs, &uploads, &mut report);
         self.set_progress(Progress::default());
@@ -2201,8 +2223,14 @@ impl<R: Remote> Engine<R> {
             Action::Conflict if self.download_only => {
                 // The cloud wins: the local copy goes to the trash, nothing is uploaded.
                 let r = w.remote.as_ref().ok_or("file vanished")?;
-                self.trash(path).map_err(|e| e.to_string())?;
-                self.download(path, None, r)?;
+                // It was a file we had: its mode stays, not the default of a new one.
+                let mode = fs::metadata(self.root.join(path)).map(|m| m.permissions());
+                let old = self.trash(path).map_err(|e| e.to_string())?;
+                self.download(path, None, r)
+                    .inspect_err(|_| put_back(&old, &self.root.join(path)))?;
+                if let Ok(mode) = mode {
+                    let _ = fs::set_permissions(self.root.join(path), mode);
+                }
             }
             Action::Conflict => {
                 let r = w.remote.as_ref().ok_or("file vanished")?;
@@ -2216,6 +2244,9 @@ impl<R: Remote> Engine<R> {
                 if w.local.is_some_and(|l| l.mtime > r.mtime + NEWER_BY_MS) {
                     // The cloud's older version goes beside it; the local one stays and goes up over the cloud's.
                     fetch_to(&self.remote, &self.root, path, &aside, None, r, None)?;
+                    if let Ok(m) = fs::metadata(self.root.join(path)) {
+                        let _ = fs::set_permissions(self.root.join(&aside), m.permissions());
+                    }
                     // The row reads "local still as the cloud's, then edited": whatever stops the upload below, the
                     // next scan sees an ordinary local edit, not another conflict with another copy of the old file.
                     let base = Base {
@@ -2241,7 +2272,8 @@ impl<R: Remote> Engine<R> {
                 // The cloud keeps no Unix mode: the copy that takes the name inherits the mode of the one moved aside.
                 let mode = fs::metadata(self.root.join(path)).map(|m| m.permissions());
                 fs::rename(self.root.join(path), self.root.join(&aside)).map_err(|e| e.to_string())?;
-                self.download(path, None, r)?;
+                self.download(path, None, r)
+                    .inspect_err(|_| put_back(&self.root.join(&aside), &self.root.join(path)))?;
                 if let Ok(mode) = mode {
                     let _ = fs::set_permissions(self.root.join(path), mode);
                 }
@@ -2262,14 +2294,22 @@ impl<R: Remote> Engine<R> {
     }
 
     /// Moves a file to `.fastsync/trash/<time>/<path>`. Its folder stays, empty or not (folders are synced).
-    fn trash(&self, rel: &str) -> std::io::Result<()> {
+    fn trash(&self, rel: &str) -> std::io::Result<PathBuf> {
         trash_move(&self.root, &self.root.join(rel), rel)
+    }
+}
+
+/// Undoes moving `old` out of the way when the download meant to replace it failed: left away, the retry would download
+/// the name as a new file, without its mode. A hard link never replaces a file that took the name meanwhile.
+fn put_back(old: &Path, dest: &Path) {
+    if fs::hard_link(old, dest).is_ok() {
+        let _ = fs::remove_file(old);
     }
 }
 
 /// Moves the file `src` to `.fastsync/trash/<time>/<rel>`: a rename, or copy + remove when `src` is on another file
 /// system (a disk mounted inside the synced folder).
-fn trash_move(root: &Path, src: &Path, rel: &str) -> std::io::Result<()> {
+fn trash_move(root: &Path, src: &Path, rel: &str) -> std::io::Result<PathBuf> {
     let batch = trash_dir(root).join(now_secs().to_string());
     let mut dest = batch.join(rel);
     // `rename` replaces a file: the same path trashed twice in one second must not eat the first copy.
@@ -2286,9 +2326,10 @@ fn trash_move(root: &Path, src: &Path, rel: &str) -> std::io::Result<()> {
             // The copy is only the trash copy once the original is gone.
             fs::remove_file(src).inspect_err(|_| {
                 let _ = fs::remove_file(&dest);
-            })
+            })?;
+            Ok(dest)
         }
-        r => r,
+        r => r.map(|()| dest),
     }
 }
 
@@ -2308,6 +2349,29 @@ pub(crate) const PARALLEL: usize = 4;
 pub static TRANSFERS: AtomicU32 = AtomicU32::new(PARALLEL as u32);
 /// The most the setting may ask for: more only trips the providers' rate limits.
 pub const MAX_TRANSFERS: u32 = 16;
+
+/// Settings: a new download that looks like a program gets `+x`. Off by default: a shared file could then be run.
+pub static EXEC_NEW: AtomicBool = AtomicBool::new(false);
+
+/// `mode` with execute added wherever read is allowed (so the umask holds) when `head` starts a script or ELF binary.
+fn exec_mode(head: &[u8], mode: u32) -> u32 {
+    if head.starts_with(b"#!") || head.starts_with(b"\x7fELF") {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode
+    }
+}
+
+fn make_executable_if_program(file: &Path) {
+    let mut head = [0; 4];
+    let Ok(n) = fs::File::open(file).and_then(|mut f| f.read(&mut head)) else {
+        return;
+    };
+    if let Ok(m) = fs::metadata(file) {
+        let mode = exec_mode(&head[..n], m.permissions().mode());
+        let _ = fs::set_permissions(file, fs::Permissions::from_mode(mode));
+    }
+}
 
 /// Largest share (percent) of the known files one run may delete.
 const GUARD_PERCENT: usize = 50;
@@ -2622,6 +2686,10 @@ fn fetch_to<R: Remote>(
             let _ = fs::set_permissions(&tmp, m.permissions());
         }
         if expect_local.is_none() {
+            // A local copy already has its source's mode.
+            if !copied && EXEC_NEW.load(Relaxed) {
+                make_executable_if_program(&tmp);
+            }
             // Nothing was here a moment ago: a file that appeared since (saved by the user between the check above
             // and here) must not be replaced, and `rename` would. A hard link fails when the name exists.
             match fs::hard_link(&tmp, &dest) {

@@ -35,6 +35,8 @@ pub struct Settings {
     /// Uploads and downloads at once (1 to `MAX_TRANSFERS`); more is faster for many small files until the service
     /// starts refusing.
     pub transfers: u32,
+    /// Gives `+x` to a newly downloaded script or Linux binary; off by default for safety.
+    pub exec_new: bool,
     /// Offers what is little tested when adding: Google Drive, OneDrive, MEGA and the cloud mounts.
     pub experimental: bool,
 }
@@ -59,6 +61,7 @@ impl Default for Settings {
             walk_minutes: 5,
             walk_fallback_minutes: 2,
             transfers: 4,
+            exec_new: false,
             experimental: false,
         }
     }
@@ -187,6 +190,7 @@ mod tests {
             walk_minutes: 15,
             walk_fallback_minutes: 1,
             transfers: 8,
+            exec_new: true,
             experimental: true,
         };
         s.save_to(&dir).unwrap();
@@ -196,6 +200,8 @@ mod tests {
         assert_eq!(loaded.trash_days, 30);
         assert_eq!((loaded.walk_minutes, loaded.walk_fallback_minutes), (15, 1));
         assert_eq!(loaded.transfers, 8);
+        assert!(loaded.exec_new);
+        assert!(!toml::from_str::<Settings>("width = 700").unwrap().exec_new);
         assert_eq!(
             (
                 loaded.language.as_str(),

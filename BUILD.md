@@ -74,6 +74,7 @@ appimage/build.sh             # needs appimagetool on PATH; writes FastSync-<ver
 - `width`, `height`, `x`, `y`, `maximized`: the window size, position and maximized state, saved when the app exits (a maximized window keeps the last normal size and position). The position is ignored on Wayland.
 
 - `transfers`: uploads and downloads at once, 1 to 16, default 4 (Preferences → Advanced → Simultaneous transfers; counts from the next run). More helps many small files until the service answers with rate limits. Each uploaded file's `up` row in the activity log (`state.db`, or the copied log) carries `check N ms, upload N ms, stat N ms`, to see where the time goes.
+- `exec_new`: `true` gives execute permission to a file downloaded for the first time that starts with `#!` or is an ELF binary; default `false` (Preferences → Advanced → Make new scripts executable). A file you already had keeps its own permissions.
 
 Next to it:
 

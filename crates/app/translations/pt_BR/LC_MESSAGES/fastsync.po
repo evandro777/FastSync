@@ -880,6 +880,14 @@ msgid "Files sent or received at once. More is faster for many small files, unti
 msgstr "Arquivos enviados ou recebidos ao mesmo tempo. Mais é mais rápido para muitos arquivos pequenos, até o serviço começar a recusar pedidos; se as sincronizações ficarem lentas ou falharem, diminua."
 
 msgctxt "SettingsDialog"
+msgid "Make new scripts executable"
+msgstr "Tornar novos scripts executáveis"
+
+msgctxt "SettingsDialog"
+msgid "A script or program downloaded for the first time (one that starts with #! or is a Linux binary, such as an AppImage) is made executable. Off by default: a file someone shares with you could then run with a double-click."
+msgstr "Um script ou programa baixado pela primeira vez (que começa com #! ou é um binário Linux, como um AppImage) fica executável. Desligado por padrão: um arquivo que alguém compartilha com você poderia então rodar com um duplo clique."
+
+msgctxt "SettingsDialog"
 msgid "Fallback check (min)"
 msgstr "Verif. reserva (min)"
 

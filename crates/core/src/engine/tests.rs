@@ -1607,6 +1607,47 @@ fn a_file_duplicated_in_the_cloud_is_copied_locally_not_downloaded() {
 }
 
 #[test]
+fn only_scripts_and_binaries_get_execute_and_only_where_readable() {
+    assert_eq!(exec_mode(b"#!/b", 0o644), 0o755);
+    assert_eq!(exec_mode(b"\x7fELF", 0o600), 0o700);
+    assert_eq!(exec_mode(b"text", 0o644), 0o644);
+    assert_eq!(exec_mode(b"#", 0o644), 0o644);
+}
+
+#[test]
+fn a_new_script_is_made_executable_when_the_setting_is_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new("exec-new");
+    write(f.remote("run.sh"), "#!/bin/sh\n", 100);
+    write(f.remote("a.txt"), "text", 100);
+    // Global: no other test reads the mode of a new download.
+    EXEC_NEW.store(true, Relaxed);
+    let r = f.engine.full_scan();
+    EXEC_NEW.store(false, Relaxed);
+    assert!(r.errors.is_empty(), "{r:?}");
+    let exec = |name| fs::metadata(f.local(name)).unwrap().permissions().mode() & 0o111;
+    assert_ne!(exec("run.sh"), 0);
+    assert_eq!(exec("a.txt"), 0);
+}
+
+#[test]
+fn a_download_only_conflict_keeps_the_local_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new("mirror-mode");
+    write(f.remote("s.sh"), "one", 300);
+    f.engine.download_only = true;
+    f.engine.full_scan();
+    write(f.local("s.sh"), "mine!!", 200);
+    fs::set_permissions(f.local("s.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    write(f.remote("s.sh"), "theirs!!!", 100);
+    let r = f.engine.full_scan();
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(fs::read_to_string(f.local("s.sh")).unwrap(), "theirs!!!");
+    let mode = fs::metadata(f.local("s.sh")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+#[test]
 fn a_cloud_edit_keeps_the_local_files_mode() {
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new("keep-mode");
@@ -3361,14 +3402,130 @@ fn a_conflict_whose_download_fails_still_keeps_the_local_edit() {
     );
     let r = e.full_scan();
     assert!(!r.errors.is_empty(), "the failed download is reported");
-    let aside = conflict_name("r.txt", &today(), 1);
     assert_eq!(
-        fs::read_to_string(f.local(&aside)).unwrap(),
+        fs::read_to_string(f.local("r.txt")).unwrap(),
         "mine",
-        "the edit is only renamed"
+        "the edit is back under its name"
     );
+    assert!(!f.local(&conflict_name("r.txt", &today(), 1)).exists());
     assert_eq!(fs::read_to_string(f.remote("r.txt")).unwrap(), "theirs!");
     assert!(e.db.base("r.txt").unwrap().is_none(), "nothing was recorded as synced");
+}
+
+fn mode_of(p: PathBuf) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn make_755(p: PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_conflict_retried_after_a_failed_download_keeps_the_mode() {
+    let f = Fixture::new("conflict-retry-mode");
+    write(f.local("s.sh"), "mine", 200);
+    make_755(f.local("s.sh"));
+    write(f.remote("s.sh"), "theirs!", 10);
+    let (root, cloud) = (f.engine.root.clone(), f.engine.remote.0.clone());
+    let mut e = Engine::new(root.clone(), NoDown(DirRemote(cloud.clone())), Db::memory().unwrap());
+    e.full_scan();
+    Engine::new(root, DirRemote(cloud), e.db).full_scan();
+    assert_eq!(fs::read_to_string(f.local("s.sh")).unwrap(), "theirs!");
+    assert_eq!(mode_of(f.local("s.sh")), 0o755);
+}
+
+#[test]
+fn the_older_cloud_copy_saved_beside_a_newer_local_file_gets_its_mode() {
+    let mut f = Fixture::new("conflict-aside-mode");
+    write(f.local("s.sh"), "mine", 10);
+    make_755(f.local("s.sh"));
+    write(f.remote("s.sh"), "theirs!", 200);
+    f.engine.full_scan();
+    assert_eq!(mode_of(f.local(&conflict_name("s.sh", &today(), 1))), 0o755);
+}
+
+/// `DirRemote` with a cloud id per file: the first letter of its name, which a rename in these tests keeps.
+struct Ids(DirRemote);
+
+impl Ids {
+    fn tag(mut i: Item) -> Item {
+        i.id = i.path.rsplit('/').next().unwrap_or_default()[..1].into();
+        i
+    }
+}
+
+impl Remote for Ids {
+    fn list(&self) -> Result<Vec<Item>> {
+        Ok(self.0.list()?.into_iter().map(Self::tag).collect())
+    }
+    fn list_dir(&self, rel: &str) -> Result<Vec<Item>> {
+        Ok(self.0.list_dir(rel)?.into_iter().map(Self::tag).collect())
+    }
+    fn stat(&self, rel: &str) -> Result<Option<Item>> {
+        Ok(self.0.stat(rel)?.map(Self::tag))
+    }
+    fn upload(&self, root: &Path, rel: &str) -> Result<()> {
+        self.0.upload(root, rel)
+    }
+    fn make_dir(&self, rel: &str) -> Result<()> {
+        self.0.make_dir(rel)
+    }
+    fn download(&self, rel: &str, dest: &Path) -> Result<()> {
+        self.0.download(rel, dest)
+    }
+    fn delete(&self, rel: &str) -> Result<()> {
+        self.0.delete(rel)
+    }
+}
+
+#[test]
+fn an_adopted_file_renamed_and_edited_keeps_its_mode_in_a_run_of_paths() {
+    let f = Fixture::new("rename-edit-paths");
+    let mut e = Engine::new(
+        f.engine.root.clone(),
+        Ids(DirRemote(f.engine.remote.0.clone())),
+        Db::memory().unwrap(),
+    );
+    // Already on both sides, as after moving over from another client: adopted, never transferred. A second file
+    // keeps the rename under the delete guard.
+    for p in ["a.sh", "k"] {
+        write(f.local(p), p, 300);
+        write(f.remote(p), p, 300);
+    }
+    assert_eq!(e.full_scan().transferred, 0);
+    make_755(f.local("a.sh"));
+    fs::remove_file(f.remote("a.sh")).unwrap();
+    write(f.remote("a2.sh"), "edited a", 100);
+    let r = e.sync_paths(&["a.sh".into(), "a2.sh".into()]);
+    assert!(r.errors.is_empty() && r.aborted.is_none(), "{r:?}");
+    assert_eq!(mode_of(f.local("a2.sh")), 0o755);
+}
+
+#[test]
+fn a_file_renamed_and_edited_in_the_cloud_keeps_its_mode() {
+    let f = Fixture::new("rename-edit-mode");
+    let mut e = Engine::new(
+        f.engine.root.clone(),
+        Ids(DirRemote(f.engine.remote.0.clone())),
+        Db::memory().unwrap(),
+    );
+    fs::create_dir_all(f.local("d")).unwrap();
+    for p in ["a.sh", "d/c.sh", "d/k"] {
+        write(f.local(p), p, 300);
+    }
+    e.full_scan();
+    make_755(f.local("a.sh"));
+    make_755(f.local("d/c.sh"));
+    fs::remove_file(f.remote("a.sh")).unwrap();
+    write(f.remote("a2.sh"), "edited a", 100);
+    fs::rename(f.remote("d"), f.remote("d2")).unwrap();
+    write(f.remote("d2/c.sh"), "edited c, longer", 100);
+    let r = e.full_scan();
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(mode_of(f.local("a2.sh")), 0o755);
+    assert_eq!(mode_of(f.local("d2/c.sh")), 0o755);
 }
 
 fn trashed(f: &Fixture, rel: &str) -> Option<String> {
