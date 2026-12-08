@@ -6,8 +6,9 @@ set -euo pipefail
 VERSION=v1.76.0 # keep in step with flatpak/, ci.yml and MIN_RCLONE
 : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK folder}"
 
-out="$(cd "$(dirname "$0")/.." && pwd)/app/src/main/jniLibs/arm64-v8a/librclone.so"
-src="${XDG_CACHE_HOME:-$HOME/.cache}/fastsync-android/rclone-$VERSION" # outside the repo (and Dropbox)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/fastsync-android" # outside the repo (and Dropbox)
+out="$cache/jniLibs/arm64-v8a/librclone.so"
+src="$cache/rclone-$VERSION"
 [ -d "$src" ] || git clone --depth 1 --branch "$VERSION" https://github.com/rclone/rclone.git "$src"
 
 mkdir -p "$(dirname "$out")"

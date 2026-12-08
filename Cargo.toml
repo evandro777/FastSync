@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/core", "crates/app"]
+# Its own workspace and lock file, so desktop CI and the Flatpak vendoring never see the Android crates.
+exclude = ["android"]
 resolver = "3"
 
 [workspace.package]
