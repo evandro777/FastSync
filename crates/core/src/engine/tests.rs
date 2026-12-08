@@ -3392,7 +3392,37 @@ impl Remote for NoDown {
 
 #[test]
 fn a_conflict_whose_download_fails_still_keeps_the_local_edit() {
-    let f = Fixture::new("conflict-fail");
+    conflict_fail("conflict-fail");
+    conflict_fail("conflict-fail-nolinks");
+}
+
+#[test]
+fn moving_back_without_hard_links_never_replaces_a_file() {
+    let f = Fixture::new("move-nolinks");
+    let (old, dest) = (f.local("old"), f.local("dest"));
+    write(old.clone(), "old", 10);
+    write(dest.clone(), "new", 10);
+    assert!(super::move_noreplace(&old, &dest).is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
+    fs::remove_file(&dest).unwrap();
+    super::move_noreplace(&old, &dest).unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+}
+
+#[test]
+fn a_new_file_and_a_cloud_edit_arrive_without_hard_links() {
+    let mut f = Fixture::new("download-nolinks");
+    write(f.remote("a.txt"), "one", 100);
+    assert!(f.engine.full_scan().errors.is_empty());
+    assert_eq!(fs::read_to_string(f.local("a.txt")).unwrap(), "one");
+    write(f.remote("a.txt"), "two!", 10);
+    assert!(f.engine.full_scan().errors.is_empty());
+    assert_eq!(fs::read_to_string(f.local("a.txt")).unwrap(), "two!");
+}
+
+fn conflict_fail(name: &str) {
+    let f = Fixture::new(name);
     write(f.local("r.txt"), "mine", 20);
     write(f.remote("r.txt"), "theirs!", 10);
     let mut e = Engine::new(
@@ -3424,7 +3454,12 @@ fn make_755(p: PathBuf) {
 
 #[test]
 fn a_conflict_retried_after_a_failed_download_keeps_the_mode() {
-    let f = Fixture::new("conflict-retry-mode");
+    conflict_retry_mode("conflict-retry-mode");
+    conflict_retry_mode("conflict-retry-mode-nolinks");
+}
+
+fn conflict_retry_mode(name: &str) {
+    let f = Fixture::new(name);
     write(f.local("s.sh"), "mine", 200);
     make_755(f.local("s.sh"));
     write(f.remote("s.sh"), "theirs!", 10);

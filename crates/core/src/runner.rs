@@ -621,7 +621,34 @@ fn lock_folder(root: &Path) -> Result<std::fs::File, String> {
             "{}: another FastSync is already syncing this folder",
             root.display()
         )),
+        // Android's shared storage has no `flock` (ENOSYS).
+        Err(std::fs::TryLockError::Error(e))
+            if cfg!(target_os = "android") && e.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            let locks = crate::settings::data_dir().ok_or("no data folder for the lock")?;
+            lock_private(root, &locks.join("locks"))
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+/// The lock kept in `locks` (app-private storage) instead of in the folder, one file per folder, so two pairs on the
+/// same folder still refuse each other. Lower case: shared storage takes two spellings for one folder.
+fn lock_private(root: &Path, locks: &Path) -> Result<std::fs::File, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let real = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let mut hasher = DefaultHasher::new();
+    real.to_string_lossy().to_lowercase().hash(&mut hasher);
+    std::fs::create_dir_all(locks).map_err(|e| format!("{}: {e}", locks.display()))?;
+    let path = locks.join(format!("{:016x}", hasher.finish()));
+    let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{}: another FastSync is already syncing this folder",
+            root.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -1891,6 +1918,21 @@ mod tests {
         drop(first);
         assert!(lock_folder(&root).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_private_lock_is_one_per_folder() {
+        let base = std::env::temp_dir().join(format!("fastsync-plock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b, locks) = (base.join("a"), base.join("b"), base.join("locks"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let first = lock_private(&a, &locks).unwrap();
+        assert!(lock_private(&a, &locks).unwrap_err().contains("another FastSync"));
+        assert!(lock_private(&b, &locks).is_ok());
+        drop(first);
+        assert!(lock_private(&a, &locks).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

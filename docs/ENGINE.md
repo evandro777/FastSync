@@ -48,3 +48,12 @@ The long per-module notes that used to sit in `AGENTS.md` (moved verbatim). Read
   - **Path runs:** `sync_paths_in` collects the folders of the reported paths (local walk, `dir_rows_under`, the feed listings' `is_dir` items, the folders a new rule hides) and asks the cloud about the rest through `lookup` (one listing per parent). `local_changes` reports folders without a row and rows without a folder, each at most once per `DIR_REPORT_EVERY` (30 min, `Engine.dir_reported`) so a folder that never settles does not start a run at every walk.
   - **Not done / unverified:** the case-only rename of an empty folder (left alone as a twin); no activity-log rows for folders. Untested against a real Dropbox/Drive/OneDrive/MEGA: the mkdir/rmdir answers (on Drive a folder holding only a Google Doc, hidden by `skip_gdocs`, may look empty to rmdir: try it before trusting), and whether the feeds report an empty folder's creation or deletion at all (if not, the 5-minute walk and the full scans find it).
 - No on-demand files: see the README.
+
+## Android shared storage (measured on a Galaxy S24, Android 17, with the core tests over `adb shell`)
+
+- **No hard links, `/data/local/tmp` included** (the app's own data folder is not checked yet). Anything that moves without replacing goes through `move_noreplace`; tests force that path with a `-nolinks` fixture name.
+- **No `flock` on `/sdcard`** (ENOSYS): `lock_private` keeps the lock in the data folder, which must be app-private.
+- **Case-insensitive**, and a rename by case alone does nothing while reporting success. A rename by case alone in the cloud is skipped as a clash on every run (nothing is deleted); renaming it by hand on the phone does nothing either: undo the rename in the cloud, or rename through a temporary name.
+- chmod is ignored and symlinks are refused: a cloud symlink fails and is retried on every run.
+- `inotifyd` reports create, write, rename and delete on `/sdcard`, yet `runner_forget` (a run of paths started by the watcher) fails there and passes in `/data/local/tmp`: cause unknown. The app only does full scans.
+- `adb shell` sees all files. The app only does with "All files access", so these runs say nothing about running without it.

@@ -15,5 +15,5 @@ cd "$src"
 # CGO so DNS goes through Android's resolver; 16 KB pages for Android 15+ phones.
 CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
     CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
-    go build -trimpath -ldflags '-s -w -extldflags=-Wl,-z,max-page-size=16384' -o "$out" .
+    go build -trimpath -ldflags "-s -w -X github.com/rclone/rclone/fs.Version=$VERSION -extldflags=-Wl,-z,max-page-size=16384" -o "$out" .
 echo "$out"

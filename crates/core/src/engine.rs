@@ -2300,10 +2300,33 @@ impl<R: Remote> Engine<R> {
 }
 
 /// Undoes moving `old` out of the way when the download meant to replace it failed: left away, the retry would download
-/// the name as a new file, without its mode. A hard link never replaces a file that took the name meanwhile.
+/// the name as a new file, without its mode.
 fn put_back(old: &Path, dest: &Path) {
-    if fs::hard_link(old, dest).is_ok() {
-        let _ = fs::remove_file(old);
+    let _ = move_noreplace(old, dest);
+}
+
+/// `fs::hard_link`; tests refuse it below a `-nolinks` folder, as Android refuses it everywhere.
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if to.to_string_lossy().contains("-nolinks") {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    fs::hard_link(from, to)
+}
+
+/// Moves `from` to `to` without replacing a file that took the name. Where hard links are refused (Android, exFAT) it
+/// looks and then renames, with the tiny window in between.
+fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    match link(from, to) {
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+        Err(_) => match fs::symlink_metadata(to) {
+            Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
+            _ => Err(ErrorKind::AlreadyExists.into()),
+        },
     }
 }
 
@@ -2692,7 +2715,7 @@ fn fetch_to<R: Remote>(
             }
             // Nothing was here a moment ago: a file that appeared since (saved by the user between the check above
             // and here) must not be replaced, and `rename` would. A hard link fails when the name exists.
-            match fs::hard_link(&tmp, &dest) {
+            match link(&tmp, &dest) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     Err("a file or link with this name appeared here, not replaced".into())
@@ -2713,29 +2736,29 @@ fn fetch_to<R: Remote>(
                 return rename_over(&tmp, &dest);
             }
             let kept = fs::symlink_metadata(&old).is_ok_and(|m| m.is_file() && Some(sig_of(&m)) == expect_local);
-            let result = if kept {
-                let put = match fs::hard_link(&tmp, &dest) {
+            if kept {
+                let put = match link(&tmp, &dest) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                         Err("a file with this name appeared here, not replaced".into())
                     }
                     Err(_) => rename_over(&tmp, &dest),
                 };
-                // Nothing new went in: the old file goes back (unless the name is taken again), so a failure never
-                // leaves the folder without it.
-                if put.is_err() {
-                    let _ = fs::hard_link(&old, &dest);
+                if put.is_ok() {
+                    let _ = fs::remove_file(&old);
+                } else if move_noreplace(&old, &dest).is_err() {
+                    // Nothing new went in and the old file cannot go back: to the trash, never deleted. Should that
+                    // fail too, it stays in `set-aside` for the next start to recover.
+                    let _ = trash_move(root, &old, local);
                 }
                 put
             } else {
                 // Edited meanwhile: the edit goes back, or to the trash when the name is taken again.
-                if fs::hard_link(&old, &dest).is_err() {
+                if move_noreplace(&old, &dest).is_err() {
                     trash_move(root, &old, local).map_err(|e| e.to_string())?;
                 }
                 Err(CHANGED.into())
-            };
-            let _ = fs::remove_file(&old);
-            result
+            }
         }
     })();
     // Whatever happened, no temp copy stays behind: a retried failure would otherwise leave one full-size file per
