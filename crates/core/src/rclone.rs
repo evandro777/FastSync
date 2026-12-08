@@ -664,6 +664,15 @@ impl Rclone {
         let _ = self.call("config/delete", json!({"name": name}));
     }
 
+    /// A remote `name` that is the folder `target` (`login:Docs`) of another remote. Deleting it leaves the login.
+    pub fn create_alias(&self, name: &str, target: &str) -> Result<()> {
+        self.call(
+            "config/create",
+            json!({"name": name, "type": "alias", "parameters": {"remote": target}, "opt": {"nonInteractive": true}}),
+        )
+        .map(drop)
+    }
+
     /// Browser login. rclone opens the browser itself and the call blocks until the user finishes, so run it off
     /// the UI thread. Every follow-up question (a Drive "shared drive?" prompt and the like) takes its default.
     /// `client` is the user's own OAuth `(client_id, client_secret)`: a private quota instead of rclone's shared one.

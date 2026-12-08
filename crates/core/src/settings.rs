@@ -71,8 +71,19 @@ fn parse(text: &str) -> Result<Settings, toml::de::Error> {
     toml::from_str(text)
 }
 
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps everything (settings, accounts, state DBs) in `dir`, for a platform without XDG folders (Android's app-private
+/// storage). Call before anything reads them; a second call changes nothing.
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
 /// `None` without `XDG_DATA_HOME` or `HOME`: better no settings than a folder dropped in the current directory.
 pub fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = DATA_DIR.get() {
+        return Some(dir.clone());
+    }
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

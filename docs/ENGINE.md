@@ -57,3 +57,11 @@ The long per-module notes that used to sit in `AGENTS.md` (moved verbatim). Read
 - chmod is ignored and symlinks are refused: a cloud symlink fails and is retried on every run.
 - `inotifyd` reports create, write, rename and delete on `/sdcard`, yet `runner_forget` (a run of paths started by the watcher) fails there and passes in `/data/local/tmp`: cause unknown. The app only does full scans.
 - `adb shell` sees all files. The app only does with "All files access", so these runs say nothing about running without it.
+
+## One-shot sync (`runner::run_once`, for Android)
+
+- One full scan on the calling thread, one at a time per process: no watcher, feed, retry list, cursor or progress. `Status::Paused` means cancelled.
+- A stop is saved in `meta` `held` like the runner's. While it is unanswered nothing is listed or moved. `resolve_held` stores the answer inside that hold, so a new stop starts unanswered and an answer never waits for a future stop. A Restore that is not carried out stays and is tried again.
+- A folder pair is an account whose rclone remote `<id>:` is an `alias` of `login:folder` (`Rclone::create_alias`). Remove a pair with `config_delete` on the alias only. The login's name must be one `accounts::new_id` cannot make.
+- `run_once` never reads Dropbox symlinks (the alias has no token): one arrives as an empty file, and editing that file would upload it over the cloud's link.
+- Tested only with `alias` remotes over a local folder (`tests/run_once.rs`): not against Dropbox.

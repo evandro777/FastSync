@@ -74,7 +74,7 @@ enum Event {
 }
 
 /// What to do with the deletes the guard stopped.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Decision {
     /// Carry them out (local files go to the trash), up to the count the card showed.
     Delete,
@@ -93,6 +93,10 @@ struct Held {
     /// saved by an older release, which keeps only the count.
     #[serde(default)]
     all: Vec<String>,
+    /// The answer to this very hold, for `run_once` (a runner keeps it in memory). In here so a new hold starts
+    /// unanswered.
+    #[serde(default)]
+    decision: Option<Decision>,
 }
 
 impl Held {
@@ -672,6 +676,135 @@ fn claim_folder(root: &Path, db: &Db) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
+/// The account's folder and state DB, for anything about to sync it.
+fn open_account(acct: &Account) -> Result<(PathBuf, Db), String> {
+    // An empty or relative folder would sync the working directory, often the home folder.
+    if !acct.has_folder() {
+        return Err("this account has no local folder".into());
+    }
+    let root = PathBuf::from(&acct.local);
+    let db = open_db(&acct.id)?;
+    // A folder that vanished after files were synced (an unmounted drive) must not be recreated empty: that looks
+    // exactly like "the user deleted everything".
+    if !root.exists() && db.count().is_ok_and(|n| n > 0) {
+        return Err(format!("{}: folder not found (unmounted?)", root.display()));
+    }
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    Ok((root, db))
+}
+
+fn open_db(id: &str) -> Result<Db, String> {
+    let dir = account_dir(id).ok_or("no data folder")?;
+    crate::files::create_private_dir(&dir).map_err(|e| e.to_string())?;
+    Db::open(&dir.join("state.db")).map_err(|e| e.to_string())
+}
+
+/// What the account's settings and provider say about the engine.
+fn configure<R: Remote>(engine: &mut Engine<R>, acct: &Account) {
+    engine.excluded = acct.excluded.clone();
+    // The vault is kept out of full listings by a filter; the feed's folder listings have none (see `list_under`).
+    if acct.kind == "onedrive" {
+        engine.excluded.push("Personal Vault".into());
+    }
+    engine.case_blind = matches!(acct.kind.as_str(), "dropbox" | "onedrive");
+    engine.purge_folders = matches!(acct.kind.as_str(), "dropbox" | "mega");
+    engine.download_only = acct.download_only;
+}
+
+/// Hands the engine the answer to a stopped run, for its next run only. `None` clears it.
+fn apply_decision<R: Remote>(engine: &mut Engine<R>, held: Option<&Held>, decision: Option<Decision>) {
+    // "Delete them" covers the paths of the card; deletes found since are judged by the guard like any others.
+    let confirmed = decision.filter(|d| *d == Decision::Delete).and(held);
+    engine.confirmed_deletes = confirmed.map(|h| h.deletes);
+    engine.confirmed_paths = confirmed
+        .filter(|h| !h.all.is_empty())
+        .map(|h| h.all.iter().cloned().collect());
+    engine.restore = decision == Some(Decision::Restore);
+}
+
+/// One `run_once` or `resolve_held` at a time: an answer must not land between a run's report and the hold it saves.
+static ONE_SHOT: Mutex<()> = Mutex::new(());
+
+/// One full sync on the calling thread, for where no worker can stay running (Android): no watcher, feed, timers or
+/// progress. A stopped run holds the account until `resolve_held`; until then nothing is listed or moved. The account's
+/// rclone remote is `<id>:`, and it may be an `alias` of a cloud folder. `Status::Paused` means cancelled.
+pub fn run_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Status {
+    let _one = ONE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync_once(acct, rc, cancel)));
+    match run {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => Status::Error(e),
+        Err(_) => Status::Error("sync stopped after an internal error".into()),
+    }
+}
+
+fn sync_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Result<Status, String> {
+    let (root, db) = open_account(acct)?;
+    let _lock = claim_folder(&root, &db)?;
+    let rules = read_rules(&root)?;
+    let held = Held::load(&db);
+    if let Some(h) = &held
+        && h.decision.is_none()
+    {
+        return Ok(h.status());
+    }
+    // `dropbox: false`: reading a Dropbox symlink needs the login's token and a path from the cloud's root, and an
+    // alias has neither. It arrives as the empty file the cloud holds.
+    let remote = RcloneRemote::new(
+        rc.clone(),
+        format!("{}:", acct.id),
+        exclude_rules(&acct.kind, &acct.excluded),
+        false,
+    );
+    let mut engine = Engine::new(root, remote, db);
+    configure(&mut engine, acct);
+    engine.cancel = cancel;
+    engine.ignore = Rules::parse(&rules);
+    let decision = held.as_ref().and_then(|h| h.decision);
+    apply_decision(&mut engine, held.as_ref(), decision);
+    let began = Instant::now();
+    let report = engine.full_scan();
+    if report.cancelled {
+        return Ok(Status::Paused);
+    }
+    engine.db.log(
+        "scan",
+        "full:rescan",
+        Some(began.elapsed().as_millis() as u64),
+        &format!("{} {}", report.transferred, report.errors.len()),
+    );
+    engine.db.trim_log();
+    if let Some((deletes, known, paths)) = &report.aborted {
+        let h = Held {
+            deletes: *deletes,
+            known: *known,
+            paths: paths.clone(),
+            all: report.aborted_paths.clone(),
+            decision: None,
+        };
+        // Not `save`, which ignores a failure: a card whose hold was not written could not be answered.
+        let text = serde_json::to_string(&h).map_err(|e| e.to_string())?;
+        engine.db.set_meta("held", &text).map_err(|e| e.to_string())?;
+    } else if decision.is_some_and(|d| carried_out(d, &report)) {
+        engine.db.del_meta("held").map_err(|e| e.to_string())?;
+    }
+    Ok(summary(&report))
+}
+
+/// The answer to a stopped `run_once`, carried out by the next one. Nothing to answer, or "Restore" on a download-only
+/// account, changes nothing.
+pub fn resolve_held(acct: &Account, decision: Decision) -> Result<(), String> {
+    let _one = ONE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let db = open_db(&acct.id)?;
+    let Some(mut h) = Held::load(&db) else { return Ok(()) };
+    if decision == Decision::Restore && acct.download_only {
+        return Ok(());
+    }
+    h.decision = Some(decision);
+    let text = serde_json::to_string(&h).map_err(|e| e.to_string())?;
+    db.set_meta("held", &text).map_err(|e| e.to_string())
+}
+
 // The worker's whole environment, handed over once by `spawn_with`: a struct would only rename the arguments.
 #[allow(clippy::too_many_arguments)]
 fn work<R: Remote + 'static>(
@@ -686,20 +819,7 @@ fn work<R: Remote + 'static>(
     on_status: Arc<dyn Fn(Status) + Send + Sync>,
     on_conflicts: &(dyn Fn(usize, String) + Send + Sync),
 ) -> Result<(), String> {
-    // An empty or relative folder would sync the working directory, often the home folder.
-    if !acct.has_folder() {
-        return Err("this account has no local folder".into());
-    }
-    let root = PathBuf::from(&acct.local);
-    let dir = account_dir(&acct.id).ok_or("no data folder")?;
-    crate::files::create_private_dir(&dir).map_err(|e| e.to_string())?;
-    let db = Db::open(&dir.join("state.db")).map_err(|e| e.to_string())?;
-    // A folder that vanished after files were synced (an unmounted drive) must not be recreated empty: that looks
-    // exactly like "the user deleted everything".
-    if !root.exists() && db.count().is_ok_and(|n| n > 0) {
-        return Err(format!("{}: folder not found (unmounted?)", root.display()));
-    }
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let (root, db) = open_account(&acct)?;
     // Held only while the account is not paused (a paused account may be the one another install is syncing).
     // A claim that fails (another install has the folder) must not end the worker: it starts paused with the error, and
     // Resume tries again once the other one lets go.
@@ -715,14 +835,7 @@ fn work<R: Remote + 'static>(
     }
     let cursor = db.meta("cursor").ok().flatten();
     let mut engine = Engine::new(root.clone(), make_remote(&acct, &rc), db);
-    engine.excluded = acct.excluded.clone();
-    // The vault is kept out of full listings by a filter; the feed's folder listings have none (see `list_under`).
-    if acct.kind == "onedrive" {
-        engine.excluded.push("Personal Vault".into());
-    }
-    engine.case_blind = matches!(acct.kind.as_str(), "dropbox" | "onedrive");
-    engine.purge_folders = matches!(acct.kind.as_str(), "dropbox" | "mega");
-    engine.download_only = acct.download_only;
+    configure(&mut engine, &acct);
     engine.cancel = cancel.clone();
     engine.files = files.clone();
     // The unchecked list the last full scan was made with. When it differs (the user just saved the folder picker),
@@ -1291,16 +1404,7 @@ impl<R: Remote> Worker<R> {
 
     /// One run of the engine (a full scan, or the queued paths) and everything that follows from it.
     fn run(&mut self) {
-        // "Delete them" covers the paths of the card; deletes found since are judged by the guard like any others.
-        let confirmed = self
-            .resolution
-            .filter(|d| *d == Decision::Delete)
-            .and(self.held.as_ref());
-        self.engine.confirmed_deletes = confirmed.map(|h| h.deletes);
-        self.engine.confirmed_paths = confirmed
-            .filter(|h| !h.all.is_empty())
-            .map(|h| h.all.iter().cloned().collect());
-        self.engine.restore = self.resolution == Some(Decision::Restore);
+        apply_decision(&mut self.engine, self.held.as_ref(), self.resolution);
         self.engine.local_moves = std::mem::take(&mut self.moves);
         let progress = self.engine.progress.clone();
         let over = AtomicBool::new(false);
@@ -1433,6 +1537,7 @@ impl<R: Remote> Worker<R> {
                 known: *known,
                 paths: paths.clone(),
                 all: report.aborted_paths.clone(),
+                decision: None,
             };
             h.save(&self.engine.db);
             (self.held, self.resolution) = (Some(h), None);
@@ -2085,6 +2190,7 @@ mod tests {
             known: 92,
             paths: vec!["a/b.txt".into(), "odd\nname".into()],
             all: vec!["a/b.txt".into(), "odd\nname".into(), "c".into()],
+            decision: Some(Decision::Restore),
         };
         h.save(&db);
         assert_eq!(Held::load(&db), Some(h));
