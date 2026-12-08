@@ -1,4 +1,4 @@
-// Family kit v4, part 2: the About card and the Preferences row shared by all Fast apps (see FastHello's
+// Family kit v6, part 2: the About card and the Preferences row shared by all Fast apps (see FastHello's
 // docs/UI-STYLE.md).
 // Copied verbatim into every app, next to family.slint. Change FastHello's copy, bump the version and copy it to the
 // others. Each app keeps its own overlay shell and puts these inside it.
@@ -43,7 +43,16 @@ export component AboutCard inherits VerticalLayout {
     }
     HorizontalLayout {
         alignment: end;
-        Button { text: @tr("Close"); primary: true; clicked => { root.close(); } }
+        // Not `primary`: closing is not an action the page asks for. Framed: in light mode Fluent's plain button is
+        // hardly told from the card.
+        Rectangle {
+            border-width: 1px;
+            border-color: Family.hairline;
+            border-radius: Family.control-radius;
+            HorizontalLayout {
+                Button { text: @tr("Close"); clicked => { root.close(); } }
+            }
+        }
     }
 }
 
