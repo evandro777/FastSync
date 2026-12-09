@@ -69,14 +69,27 @@ private fun sharedPath(tree: Uri): String? {
     return if (id.startsWith("primary:")) "$shared/${id.removePrefix("primary:")}".trimEnd('/') else null
 }
 
+/** Add: sign in to the Dropbox account first (as on the desktop), then choose its folders and the phone folder. */
 @Composable
 internal fun AddPage() {
+    val id = State.adding
+    if (id != null) return AddForm(id)
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { Header(stringResource(R.string.add_pair)) }
+        item { StatusLines() }
+        item { SignInBlock(State.busy.isEmpty()) }
+    }
+}
+
+/** `account`: the login the sign-in made; it is no pair until Save. */
+@Composable
+private fun AddForm(account: String) {
     val context = LocalContext.current
     var local by rememberSaveable { mutableStateOf("") }
     var downloadOnly by rememberSaveable { mutableStateOf(false) }
     // The whole Dropbox unless the user ticks folders: the same choice as the desktop's, saved once with the pair.
     var choice by remember { mutableStateOf(Choice(false, emptyList(), emptyList())) }
-    val dirs = rememberDirs { listDirs(it) }
+    val dirs = rememberDirs { pairDirs(account, it) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             val path = sharedPath(uri)
@@ -98,8 +111,10 @@ internal fun AddPage() {
                 enabled = idle && State.allFiles && local.isNotEmpty() && !(choice.includeOnly && choice.included.isEmpty()),
                 onClick = {
                     State.run(context, context.getString(R.string.busy_adding)) {
-                        withContext(Dispatchers.IO) { addPair(local, downloadOnly, choice) }
+                        withContext(Dispatchers.IO) { addPair(account, local, downloadOnly, choice) }
                         State.refresh(context.filesDir.path)
+                        State.adding = null
+                        State.forget(account)
                         State.page = Page.Main
                     }
                 },
@@ -220,6 +235,7 @@ internal fun EditPage(id: String) {
             Text(stringResource(R.string.full_check_help), style = MaterialTheme.typography.bodySmall)
         }
         item { Text(stringResource(R.string.edit_note), style = MaterialTheme.typography.bodySmall) }
+        item { SignInAgain(id, idle) }
         item {
             TextButton(enabled = idle, onClick = { confirmRemove = true }) {
                 Text(stringResource(R.string.remove), color = MaterialTheme.colorScheme.error)
@@ -460,9 +476,6 @@ internal fun PrefsPage() {
     var schedule by remember { mutableStateOf(Schedule.load(context)) }
     var app by remember { mutableStateOf<AppSettings?>(null) }
     var transfers by remember { mutableFloatStateOf(4f) }
-    var own by rememberSaveable { mutableStateOf(false) }
-    var clientId by rememberSaveable { mutableStateOf("") }
-    var clientSecret by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { runCatching { settings() } }.onSuccess {
             app = it
@@ -530,23 +543,32 @@ internal fun PrefsPage() {
                 }
             }
         }
-        item {
-            Text(stringResource(R.string.account_title), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.relogin_help), style = MaterialTheme.typography.bodySmall)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = own, onCheckedChange = { own = it })
-                Text(stringResource(R.string.own_client))
-            }
-            if (own) ClientFields(clientId, clientSecret, { clientId = it }, { clientSecret = it })
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = idle, onClick = {
-                    signIn(context, true, if (own) clientId else "", if (own) clientSecret else "")
-                }) { Text(stringResource(R.string.relogin)) }
-                if (State.signingIn) {
-                    OutlinedButton(onClick = {
-                        State.scope.launch(Dispatchers.IO) { runCatching { cancelLogin() } }
-                    }) { Text(stringResource(R.string.cancel_sign_in)) }
-                }
+    }
+}
+
+/** A new login for this pair's Dropbox account (revoked, or the user's own client ID). */
+@Composable
+private fun SignInAgain(id: String, idle: Boolean) {
+    val context = LocalContext.current
+    var own by rememberSaveable { mutableStateOf(false) }
+    var clientId by rememberSaveable { mutableStateOf("") }
+    var clientSecret by rememberSaveable { mutableStateOf("") }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.account_title), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.relogin_help), style = MaterialTheme.typography.bodySmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = own, onCheckedChange = { own = it })
+            Text(stringResource(R.string.own_client))
+        }
+        if (own) ClientFields(clientId, clientSecret, { clientId = it }, { clientSecret = it })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = idle, onClick = {
+                signIn(context, id, if (own) clientId else "", if (own) clientSecret else "")
+            }) { Text(stringResource(R.string.relogin)) }
+            if (State.signingIn) {
+                OutlinedButton(onClick = {
+                    State.scope.launch(Dispatchers.IO) { runCatching { cancelLogin() } }
+                }) { Text(stringResource(R.string.cancel_sign_in)) }
             }
         }
     }

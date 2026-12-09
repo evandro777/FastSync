@@ -15,8 +15,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.fastsync_android.cancelLogin
+import uniffi.fastsync_android.discardLogin
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -29,6 +34,15 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.safeDrawingPadding().padding(16.dp)) {
                         BackHandler(State.page != Page.Main) { State.page = State.page.parent() }
+                        // Leaving Add drops its login (and stops one still being made). Keyed on `adding` too: a
+                        // sign-in that ends after the user left Add is dropped as well.
+                        LaunchedEffect(State.page, State.adding, State.signingNew) {
+                            if (State.page == Page.Add) return@LaunchedEffect
+                            if (State.signingNew) withContext(Dispatchers.IO) { cancelLogin() }
+                            val id = State.adding ?: return@LaunchedEffect
+                            withContext(Dispatchers.IO) { discardLogin(id) }
+                            if (State.adding == id) State.adding = null
+                        }
                         when (val page = State.page) {
                             Page.Main -> MainPage()
                             Page.Add -> AddPage()

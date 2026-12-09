@@ -21,8 +21,14 @@ use fastsync_core::{
 
 uniffi::setup_scaffolding!();
 
-/// The rclone remote holding the Dropbox login; `accounts::new_id` only makes `a` + hex.
+/// The shared Dropbox login of pairs made before every pair got its own (`<id>login`); `accounts::new_id` only makes
+/// `a` + hex, so neither name can clash with a pair.
 const LOGIN: &str = "login";
+
+/// The rclone remote that holds a pair's own login.
+fn login_name(id: &str) -> String {
+    format!("{id}login")
+}
 /// Where folder pairs may live: the phone's own shared storage.
 const SHARED: &str = "/storage/emulated/0";
 /// The trash screen lists this many files at most (the newest).
@@ -258,6 +264,9 @@ pub fn init(files_dir: String) -> Result<(), Failure> {
     if RCLONE.get().is_none() {
         let config = accounts::rclone_config().ok_or_else(|| "no data folder".to_string())?;
         let rc = Rclone::start(&config)?;
+        // Only here, once per process: `init` runs again after every sign-in, and a sweep then would delete the
+        // login an Add is still holding.
+        sweep(&rc);
         let _ = RCLONE.set(Arc::new(rc));
     }
     // The desktop's app sets this at start-up; the engine reads it for every run.
@@ -265,10 +274,71 @@ pub fn init(files_dir: String) -> Result<(), Failure> {
     Ok(())
 }
 
-#[uniffi::export]
-pub fn logged_in() -> Result<bool, Failure> {
-    // rclone writes the token only when the login finishes.
-    Ok(rclone()?.config_get(LOGIN)?["token"].as_str().is_some())
+/// A remote of rclone.conf as `(name, type, target)`; the target is an alias's `login:folder`, else empty.
+type Remote = (String, String, String);
+
+/// Remotes nothing uses: an alias with no pair (an Add that was never finished) and a login no kept alias points at.
+/// Nothing is listed when there are no pairs but aliases exist: a pairs file that failed to load looks like that, and
+/// the sweep would then delete every login.
+fn unused_remotes(remotes: &[Remote], ids: &[String]) -> Vec<String> {
+    let is_alias = |r: &Remote| r.1 == "alias";
+    // A pair whose alias is not in the list (it could not be read, or is gone) leaves its login looking unused.
+    let every_pair_has_its_alias = ids.iter().all(|id| remotes.iter().any(|r| is_alias(r) && &r.0 == id));
+    if !every_pair_has_its_alias || (ids.is_empty() && remotes.iter().any(is_alias)) {
+        return Vec::new();
+    }
+    let kept: Vec<&str> = remotes
+        .iter()
+        .filter(|r| is_alias(r) && ids.contains(&r.0))
+        .filter_map(|r| r.2.split_once(':').map(|t| t.0))
+        .collect();
+    remotes
+        .iter()
+        .filter(|r| {
+            if is_alias(r) {
+                !ids.contains(&r.0)
+            } else {
+                !kept.contains(&r.0.as_str())
+            }
+        })
+        .map(|r| r.0.clone())
+        .collect()
+}
+
+/// Deletes what `unused_remotes` names. Best effort: what stays is found again at the next start.
+fn sweep(rc: &Rclone) {
+    let Ok(list) = rc.call("config/listremotes", Default::default()) else {
+        return;
+    };
+    // All or nothing: a remote that cannot be read must not make the login behind it look unused.
+    let Some(remotes) = list["remotes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .map(|n| {
+            let c = rc.config_get(n).ok()?;
+            let text = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+            Some((n.to_string(), text("type"), text("remote")))
+        })
+        .collect::<Option<Vec<Remote>>>()
+    else {
+        return;
+    };
+    let ids: Vec<String> = accounts::load().into_iter().map(|a| a.id).collect();
+    for name in unused_remotes(&remotes, &ids) {
+        rc.config_delete(&name);
+    }
+}
+
+/// The login remote behind a pair's alias (`login` for a pair made before every pair had its own).
+fn login_of(rc: &Rclone, id: &str) -> Result<String, Failure> {
+    let cfg = rc.config_get(id)?;
+    cfg["remote"]
+        .as_str()
+        .and_then(|r| r.split_once(':'))
+        .map(|t| t.0.to_string())
+        .ok_or(Failure::NoSuchPair)
 }
 
 /// The client ID and secret of the user's own Dropbox app (`docs/OWN-CLIENT-ID.md`), or neither.
@@ -284,38 +354,87 @@ fn client(id: &Option<String>, secret: &Option<String>) -> Result<Option<(String
     }
 }
 
-/// Returns when the user has finished in the browser; `login_url` gives the page to open meanwhile.
+/// Signs in a new Dropbox account for a pair to come. Returns when the user has finished in the browser (`login_url`
+/// gives the page to open meanwhile), with the id the Add page then lists (`pair_dirs`) and saves (`add_pair`) under.
+/// The id is an alias of the new login and no pair yet: `discard_login` removes it if the Add is abandoned.
 #[uniffi::export]
-pub fn login(client_id: Option<String>, client_secret: Option<String>) -> Result<(), Failure> {
+pub fn login(client_id: Option<String>, client_secret: Option<String>) -> Result<String, Failure> {
     let rc = rclone()?;
     let own = client(&client_id, &client_secret)?;
     LOGIN_CANCELLED.store(false, Ordering::Relaxed);
-    rc.login(
-        LOGIN,
-        "dropbox",
-        None,
-        own.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
-    )
-    .inspect_err(|_| rc.config_delete(LOGIN))?;
-    Ok(())
+    let id = accounts::new_id(&accounts::load());
+    let name = login_name(&id);
+    let own = own.as_ref().map(|(i, s)| (i.as_str(), s.as_str()));
+    rc.login(&name, "dropbox", None, own)
+        .inspect_err(|_| rc.config_delete(&name))?;
+    // A login the user cancelled just as it finished is not kept.
+    if LOGIN_CANCELLED.load(Ordering::Relaxed) {
+        rc.config_delete(&name);
+        return Err("cancelled".to_string().into());
+    }
+    rc.create_alias(&id, &format!("{name}:"))
+        .inspect_err(|_| rc.config_delete(&name))?;
+    Ok(id)
+}
+
+/// Drops the login `login` made when the Add that wanted it is abandoned. Nothing happens while a change is under way
+/// (an `add_pair` may be saving this very id): the sweep at the next start finds it.
+#[uniffi::export]
+pub fn discard_login(id: String) {
+    let (Some(_busy), Ok(rc)) = (try_busy(), rclone()) else {
+        return;
+    };
+    if pair(&id).is_ok() {
+        return;
+    }
+    rc.config_delete(&id);
+    rc.config_delete(&login_name(&id));
 }
 
 /// A new login for the same Dropbox account (the old one was revoked, or the user wants their own client ID). It is
 /// made and checked under a temporary name and replaces the working one only if it works and was not cancelled: a
-/// failure leaves the old login. The folder pairs are not touched.
+/// failure leaves the old login. A pair that still shares the old `login` gets its own instead (the other pairs may be
+/// another account, and a different one here must not switch them): the shared login is left alone and goes with its
+/// last pair at the next start.
 #[uniffi::export]
-pub fn relogin(client_id: Option<String>, client_secret: Option<String>) -> Result<(), Failure> {
+pub fn relogin(id: String, client_id: Option<String>, client_secret: Option<String>) -> Result<(), Failure> {
     let rc = rclone()?;
     let own = client(&client_id, &client_secret)?;
+    let own = own.as_ref().map(|(i, s)| (i.as_str(), s.as_str()));
     LOGIN_CANCELLED.store(false, Ordering::Relaxed);
-    rc.reauth(
-        LOGIN,
-        "dropbox",
-        None,
-        own.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
-        &|| !LOGIN_CANCELLED.load(Ordering::Relaxed),
-    )?;
-    Ok(())
+    let login = login_of(rc, &id)?;
+    if login != LOGIN {
+        rc.reauth(&login, "dropbox", None, own, &|| {
+            !LOGIN_CANCELLED.load(Ordering::Relaxed)
+        })?;
+        return Ok(());
+    }
+    let name = login_name(&id);
+    let result = (|| -> Result<(), Failure> {
+        rc.login(&name, "dropbox", None, own)?;
+        rc.list_dirs(&format!("{name}:"), "", &[])?;
+        if LOGIN_CANCELLED.load(Ordering::Relaxed) {
+            return Err(Failure::Message("cancelled".into()));
+        }
+        // The alias changes under BUSY, so no run reads it half way; the old cursor belongs to the old login.
+        let _busy = busy()?;
+        let a = pair(&id)?;
+        rc.create_alias(&id, &format!("{name}:"))?;
+        // Not fatal: the alias already points at the new login, and a cursor the new account refuses falls back to a
+        // full scan anyway. The new login must not be deleted from here on.
+        let _ = runner::force_full_scan(&a);
+        Ok(())
+    })();
+    if result.is_err() {
+        rc.config_delete(&name);
+    }
+    result
+}
+
+/// Who is signed in for a pair (e-mail or name); empty when the provider does not say.
+#[uniffi::export]
+pub fn account_name(id: String) -> Result<String, Failure> {
+    Ok(runner::user_name(&pair(&id)?, rclone()?)?)
 }
 
 /// The sign-in page of the login under way, once rclone's callback server is up.
@@ -332,17 +451,12 @@ pub fn cancel_login() -> Result<(), Failure> {
     Ok(())
 }
 
-/// The space used in the Dropbox account (every pair shares it).
+/// The space used in the Dropbox account of a pair.
 #[uniffi::export]
-pub fn space() -> Result<Space, Failure> {
-    let (used, total) = rclone()?.about(&format!("{LOGIN}:"))?;
+pub fn space(id: String) -> Result<Space, Failure> {
+    let rc = rclone()?;
+    let (used, total) = rc.about(&format!("{}:", login_of(rc, &id)?))?;
     Ok(Space { used, total })
-}
-
-/// The cloud folders directly in `path` (`""` = the root).
-#[uniffi::export]
-pub fn list_dirs(path: String) -> Result<Vec<String>, Failure> {
-    Ok(rclone()?.list_dirs(&format!("{LOGIN}:"), &path, &[])?)
 }
 
 #[uniffi::export]
@@ -363,7 +477,8 @@ pub fn pairs() -> Result<Vec<Pair>, Failure> {
             let cloud = target
                 .as_ref()
                 .and_then(|c| c["remote"].as_str())
-                .and_then(|r| r.strip_prefix(&format!("{LOGIN}:")))
+                .and_then(|r| r.split_once(':'))
+                .map(|t| t.1)
                 .unwrap_or_default()
                 .to_string();
             // Every run ends with a `scan` row (message: "<transferred> <errors>"), the last it writes.
@@ -422,8 +537,9 @@ pub fn remove_pair(id: String) -> Result<(), Failure> {
     if pair(&id).is_ok() {
         return Err(Failure::NotSaved);
     }
-    // The alias only, never `LOGIN`.
+    // The alias and the pair's own login; the shared `LOGIN` of older pairs goes with the next start's sweep.
     rc.config_delete(&id);
+    rc.config_delete(&login_name(&id));
     // The DB too: a new pair given this id must not read these rows as deleted files.
     let dir = accounts::account_dir(&id).ok_or_else(|| "no data folder".to_string())?;
     match fs::remove_dir_all(dir) {
@@ -432,16 +548,19 @@ pub fn remove_pair(id: String) -> Result<(), Failure> {
     }
 }
 
-/// Syncs the whole Dropbox, narrowed by `choice`, with the phone folder `local`, which must be new or empty.
+/// Syncs the whole Dropbox of the login `login` made (`id`), narrowed by `choice`, with the phone folder `local`, which
+/// must be new or empty.
 #[uniffi::export]
-pub fn add_pair(local: String, download_only: bool, choice: Choice) -> Result<(), Failure> {
+pub fn add_pair(id: String, local: String, download_only: bool, choice: Choice) -> Result<(), Failure> {
     let _busy = busy()?;
     let rc = rclone()?;
     let mut all = accounts::load();
     check_local(&local, &all)?;
     check_choice(&choice)?;
-    let id = accounts::new_id(&all);
-    rc.create_alias(&id, &format!("{LOGIN}:"))?;
+    // The alias `login` made and nothing else: a sweep or a discard may have removed it meanwhile.
+    if all.iter().any(|a| a.id == id) || rc.config_get(&id)?["type"] != "alias" {
+        return Err(Failure::NoSuchPair);
+    }
     let mut account = Account {
         id: id.clone(),
         kind: "dropbox".into(),
@@ -453,8 +572,8 @@ pub fn add_pair(local: String, download_only: bool, choice: Choice) -> Result<()
     all.push(account);
     accounts::save(&all);
     // `save` only prints a failure.
+    // The login stays, so the user can try again; leaving the Add page discards it.
     if !accounts::load().iter().any(|a| a.id == id) {
-        rc.config_delete(&id);
         return Err(Failure::NotSaved);
     }
     Ok(())
@@ -718,7 +837,8 @@ pub fn web_url(id: String) -> Result<String, Failure> {
     let cfg = rclone()?.config_get(&pair(&id)?.id)?;
     let cloud = cfg["remote"]
         .as_str()
-        .and_then(|r| r.strip_prefix(&format!("{LOGIN}:")))
+        .and_then(|r| r.split_once(':'))
+        .map(|t| t.1)
         .ok_or(Failure::NoSuchPair)?;
     Ok(web::dropbox_url(cloud, true))
 }
@@ -951,6 +1071,38 @@ mod tests {
         assert!(top.checked && top.enabled);
         assert!(inside.checked && !inside.enabled);
         assert!(!other.checked && other.enabled);
+    }
+
+    #[test]
+    fn the_sweep_keeps_what_a_pair_uses_and_drops_the_rest() {
+        let r = |n: &str, t: &str, to: &str| (n.to_string(), t.to_string(), to.to_string());
+        let ids = ["a1".to_string(), "a2".to_string()];
+        let remotes = [
+            r("login", "dropbox", ""),
+            r("a1", "alias", "login:"),
+            r("a2", "alias", "a2login:"),
+            r("a2login", "dropbox", ""),
+            // An Add never finished, and a login nobody points at.
+            r("a3", "alias", "a3login:"),
+            r("a3login", "dropbox", ""),
+            r("a4login", "dropbox", ""),
+            r("a2x", "dropbox", ""),
+        ];
+        assert_eq!(unused_remotes(&remotes, &ids), ["a3", "a3login", "a4login", "a2x"]);
+        // The last old pair removed (its alias went with it): the shared login goes too.
+        assert_eq!(unused_remotes(&remotes[..1], &["a9".to_string()]), Vec::<String>::new());
+        assert_eq!(
+            unused_remotes(
+                &[r("login", "dropbox", ""), r("a9", "alias", "a9login:")],
+                &["a9".to_string()]
+            ),
+            ["login"]
+        );
+        // No pairs loaded but aliases exist: a pairs file that failed to load must not cost every login.
+        assert!(unused_remotes(&remotes, &[]).is_empty());
+        // A pair whose alias is not in the list: its login must not be swept.
+        assert!(unused_remotes(&remotes[3..], &ids).is_empty());
+        assert_eq!(unused_remotes(&remotes[..1], &[]), ["login"]);
     }
 
     #[test]

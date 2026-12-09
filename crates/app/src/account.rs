@@ -217,8 +217,11 @@ pub(crate) fn reauth(ui: &Main, then: (String, bool)) {
             return;
         }
         if result.is_ok() {
-            // So a second Save does not log in again.
-            state().edit_client = Some(wanted);
+            // So a second Save does not log in again; and the next pass asks who is signed in now.
+            let mut s = state();
+            s.edit_client = Some(wanted);
+            s.users.remove(&acct.id);
+            drop(s);
             // The mounted cloud folder still holds the old login. With uploads waiting it stays until Quit.
             if unmount_idle(&acct.id) {
                 remount_kept(&acct.id, weak.clone());
@@ -261,8 +264,9 @@ pub(crate) fn reauth(ui: &Main, then: (String, bool)) {
 /// Whether a provider or rclone error means the saved login is no longer accepted (expired or revoked token), as
 /// opposed to a network or server problem, where opening the browser would not help.
 pub(crate) fn login_expired(error: &str) -> bool {
-    const SIGNS: [&str; 10] = [
+    const SIGNS: [&str; 11] = [
         "invalid_grant",
+        "authenticationexception", // OneDrive's 401 body: "HTTP 401 AuthenticationException"
         "token expired",
         "expired_access_token",
         "invalid_access_token",

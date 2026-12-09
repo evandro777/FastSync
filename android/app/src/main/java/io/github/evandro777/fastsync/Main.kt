@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import uniffi.fastsync_android.*
@@ -26,11 +27,14 @@ import uniffi.fastsync_android.*
 internal fun MainPage() {
     val context = LocalContext.current
     val idle = State.busy.isEmpty()
+    // Space and user are asked again when a run ends or the pairs change.
+    // Launched on the process scope: the effect restarts when `idle` flips, which would drop an answer on its way.
+    LaunchedEffect(State.pairs.map { it.id }, idle) { State.scope.launch { State.refreshSpace() } }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 Text("FastSync", style = MaterialTheme.typography.headlineSmall)
-                if (State.loggedIn) TextButton(onClick = { State.page = Page.Prefs }) { Text(stringResource(R.string.settings)) }
+                TextButton(onClick = { State.page = Page.Prefs }) { Text(stringResource(R.string.settings)) }
             }
         }
         item { StatusLines() }
@@ -43,11 +47,6 @@ internal fun MainPage() {
                 }) { Text(stringResource(R.string.allow_access)) }
             }
         }
-        if (!State.loggedIn) {
-            item { SignInBlock(idle) }
-            return@LazyColumn
-        }
-        item { SpaceGauge() }
         if (State.pairs.isEmpty()) item { Text(stringResource(R.string.no_folders)) }
         items(State.pairs, key = { it.id }) { PairCard(it, idle) }
         item { Button(enabled = idle, onClick = { State.page = Page.Add }) { Text(stringResource(R.string.add_pair)) } }
@@ -82,8 +81,9 @@ internal fun ClientFields(id: String, secret: String, onId: (String) -> Unit, on
     }
 }
 
+/** Signs in a new Dropbox account: the first step of Add. */
 @Composable
-private fun SignInBlock(idle: Boolean) {
+internal fun SignInBlock(idle: Boolean) {
     val context = LocalContext.current
     var own by rememberSaveable { mutableStateOf(false) }
     var id by rememberSaveable { mutableStateOf("") }
@@ -95,7 +95,7 @@ private fun SignInBlock(idle: Boolean) {
         }
         if (own) ClientFields(id, secret, { id = it }, { secret = it })
         Button(enabled = idle, onClick = {
-            signIn(context, false, if (own) id else "", if (own) secret else "")
+            signIn(context, null, if (own) id else "", if (own) secret else "")
         }) { Text(stringResource(R.string.sign_in)) }
         if (State.signingIn) {
             OutlinedButton(onClick = {
@@ -105,12 +105,10 @@ private fun SignInBlock(idle: Boolean) {
     }
 }
 
-/** Dropbox's space, once: every pair shares the account. Amber from 80%, red from 95%. */
+/** The space of a pair's Dropbox account. Amber from 80%, red from 95%. */
 @Composable
-private fun SpaceGauge() {
+private fun SpaceGauge(space: Space) {
     val context = LocalContext.current
-    LaunchedEffect(State.loggedIn, State.busy.isEmpty()) { State.refreshSpace() }
-    val space = State.space ?: return
     val total = space.total
     if (total == null || total == 0UL) {
         Text(stringResource(R.string.space_used_only, size(context, space.used)), style = MaterialTheme.typography.bodySmall)
@@ -146,6 +144,9 @@ private fun PairCard(pair: Pair, idle: Boolean) {
                 if (pair.cloud.isEmpty()) stringResource(R.string.whole_dropbox) else stringResource(R.string.dropbox_folder, pair.cloud),
                 style = MaterialTheme.typography.bodySmall,
             )
+            // Which Dropbox account this card is (raw text from Dropbox), and its space.
+            State.users[pair.id]?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            State.spaces[pair.id]?.let { SpaceGauge(it) }
             val tags = listOfNotNull(
                 if (pair.downloadOnly) stringResource(R.string.download_only) else null,
                 if (pair.includeOnly) stringResource(R.string.include_only_tag) else null,

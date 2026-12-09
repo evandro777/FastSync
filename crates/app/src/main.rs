@@ -58,6 +58,8 @@ struct State {
     warned: HashSet<String>,
     /// Cloud usage per account id: (used, total) bytes, from `operations/about`. A failed read keeps the old value.
     quota: HashMap<String, (u64, Option<u64>)>,
+    /// The signed-in user per account id (e-mail or name), asked once per login; dropped when the login is renewed.
+    users: HashMap<String, String>,
     /// Per account with a mounted cloud folder: its waiting uploads (`open::watch_uploads`).
     uploads: HashMap<String, Uploads>,
 }
@@ -75,6 +77,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         starting: HashSet::new(),
         warned: HashSet::new(),
         quota: HashMap::new(),
+        users: HashMap::new(),
         uploads: HashMap::new(),
     })
 });
@@ -328,6 +331,11 @@ fn main() {
                     for a in &accts {
                         if let Ok(q) = rc.about(&remote_fs(a)) {
                             state().quota.insert(a.id.clone(), q);
+                        }
+                        // Once per login; a failure is tried again at the next pass.
+                        let known = state().users.contains_key(&a.id);
+                        if !known && let Ok(u) = runner::user_name(a, &rc) {
+                            state().users.insert(a.id.clone(), u);
                         }
                     }
                     let _ = quota_weak.upgrade_in_event_loop(|ui| refresh(&ui));
@@ -1070,6 +1078,7 @@ fn remove_account(ui: &Main, id: &str) {
         let local = s.accounts.iter().find(|a| a.id == id).map(|a| a.local.clone());
         s.accounts.retain(|a| a.id != id);
         s.status.remove(id);
+        s.users.remove(id);
         accounts::save(&s.accounts);
         (s.rc.clone(), id.to_string(), local.unwrap_or_default(), runner)
     };
@@ -1300,6 +1309,7 @@ mod tests {
             "HTTP error 401 (401 Unauthorized) returned body: {\"error\":{\"code\":\"InvalidAuthenticationToken\"}}",
             "expired_access_token/..",
             "failed to refresh token",
+            "onedrive root: HTTP 401 AuthenticationException",
         ] {
             assert!(login_expired(e), "{e}");
         }
@@ -1425,6 +1435,7 @@ mod tests {
             starting: HashSet::new(),
             warned: HashSet::new(),
             quota: HashMap::new(),
+            users: HashMap::new(),
             uploads: HashMap::new(),
         }
     }

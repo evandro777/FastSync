@@ -728,9 +728,57 @@ pub fn impact(
     out
 }
 
+/// Who is signed in: the e-mail (OneDrive: the drive owner's, rclone's scopes have no `User.Read`), else a display name.
+/// Empty when the answer has neither.
+pub fn user_of(kind: &str, v: &Value) -> String {
+    let pick = |p: &[&Value]| p.iter().map(|x| s(x)).find(|x| !x.is_empty()).unwrap_or_default();
+    match kind {
+        "dropbox" => pick(&[&v["email"], &v["name"]["display_name"]]),
+        "drive" => pick(&[&v["user"]["emailAddress"], &v["user"]["displayName"]]),
+        "onedrive" => pick(&[&v["owner"]["user"]["email"], &v["owner"]["user"]["displayName"]]),
+        _ => String::new(),
+    }
+}
+
+/// The account behind a login, asked of the provider. Untested against the real services.
+pub fn account_user(kind: &str, token: Token) -> Result<String> {
+    let http = Http::new(token);
+    let (st, v) = match kind {
+        "dropbox" => http.post(
+            "https://api.dropboxapi.com/2/users/get_current_account",
+            &Value::Null,
+            true,
+        )?,
+        "drive" => http.get(&format!("{DRIVE}/about?fields=user"))?,
+        "onedrive" => http.get(GRAPH)?,
+        _ => return Ok(String::new()),
+    };
+    if st != 200 {
+        return fail("account", st, &v);
+    }
+    Ok(user_of(kind, &v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signed_in_user_is_read_per_provider() {
+        let mail = json!({"email": "me@x.org", "name": {"display_name": "Me"}});
+        assert_eq!(user_of("dropbox", &mail), "me@x.org");
+        assert_eq!(user_of("dropbox", &json!({"name": {"display_name": "Me"}})), "Me");
+        assert_eq!(
+            user_of("drive", &json!({"user": {"emailAddress": "d@x.org"}})),
+            "d@x.org"
+        );
+        assert_eq!(
+            user_of("onedrive", &json!({"owner": {"user": {"displayName": "O"}}})),
+            "O"
+        );
+        assert_eq!(user_of("dropbox", &json!({})), "");
+        assert_eq!(user_of("mega", &mail), "");
+    }
 
     #[test]
     fn names_rclone_spells_differently_are_told_apart_per_provider() {

@@ -81,12 +81,24 @@ It has never been run in anger: the first PR is its real test.
 - Release builds are not minified: the UniFFI bindings and JNA load the library by reflection.
 - Dropbox login: `Rclone::login` with rclone's callback on `127.0.0.1:53682`, opened in the phone's browser. The embedded
   client ID is used only when CI passes `FASTSYNC_DROPBOX_CLIENT_ID`; a local build uses rclone's shared one.
+- **One login per pair (several Dropbox accounts), as on the desktop.** Add = `login` (makes the id, the login remote
+  `<id>login` and the alias `<id>` → `<id>login:`; returns the id) → the folders page lists through `pair_dirs(id)` → `add_pair(id, …)`
+  saves. Between the two the alias is no pair: `discard_login` (under `try_busy`: it never races an `add_pair`) drops it
+  when Add is left (`MainActivity`'s effect on `page`/`adding`/`signingNew`, which also cancels a sign-in still open), and
+  `sweep` in `init` (only the first call of the process, never when pairs are empty but aliases exist: a pairs file
+  that failed to load) deletes aliases without a pair and logins no kept alias points at (`unused_remotes`, tested).
+  Pairs made before this keep the shared remote `login`; "Sign in again" on such a pair gives it its own `<id>login`
+  (the shared one is never touched, so a different account there cannot switch the other old pairs) and resets its feed
+  cursor; once no alias points at `login`, the next start's sweep removes it. `login_of(id)` reads the login behind an
+  alias. The card shows who is signed in (`account_name` → `runner::user_name` → `delta::account_user`: Dropbox
+  `users/get_current_account`, Drive `about`, OneDrive drive owner; untested against real accounts) and that account's
+  space (`space(id)`), both asked by `State.refreshSpace`.
 
 ## Folders page (Include / Exclude)
 
 Same choice as the desktop's folders dialog (`docs/ENGINE.md`, "Folder choice"): two radio rows, **All but the unticked folders** (Exclude) and **Only the ticked folders** (Include). The engine already honoured both (`Account::scope`). Ticks are **staged, saved once** as on the desktop: the page holds a `Choice` (`include_only`, `included`, `excluded`), `row_state` and `toggle_choice` are pure bridge functions over it (rows from the shared `accounts::pick_state`), and `save_choice` / `add_pair(.., choice)` write it in one `update_pair`. `folderChoice` (Screens.kt) is the picker shared by the Add and Folders pages. Each mode keeps its own list. An Include choice may never be empty (`Failure::TickOne`; the Save button is off then). Saving a choice that takes folders out asks for a yes first (`narrows`: what is out goes to the phone folder's trash, never the cloud copy). A `stopped` row `include:<dir>` has its own text. Untested on a phone.
 
-A pair is always the **whole Dropbox** (the alias is `login:`, `Pair.cloud` is `""`, the UI says "the whole Dropbox"), narrowed by the choice; there is no per-pair cloud folder any more. The feed, web link and engine already handled an empty base. Pairs made by older builds with a cloud folder keep working.
+A pair is always the **whole Dropbox** (the alias is `<login>:`, `Pair.cloud` is `""`, the UI says "the whole Dropbox"), narrowed by the choice; there is no per-pair cloud folder any more. The feed, web link and engine already handled an empty base. Pairs made by older builds with a cloud folder keep working.
 
 ## Not done
 

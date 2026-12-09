@@ -34,20 +34,35 @@ internal object State {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     var busy by mutableStateOf("")
     var message by mutableStateOf("")
-    var loggedIn by mutableStateOf(false)
     var pairs by mutableStateOf(listOf<Pair>())
+
+    /** The login the Add page works with: signed in, no pair yet. `discardLogin` drops it when Add is left. */
+    var adding by mutableStateOf<String?>(null)
     var page by mutableStateOf<Page>(Page.Main)
     var allFiles by mutableStateOf(false)
     var signingIn by mutableStateOf(false)
+
+    /** The sign-in under way is the Add page's (not a pair's "Sign in again"). */
+    var signingNew by mutableStateOf(false)
 
     /** The pair being synced, and where its run is. */
     var syncing by mutableStateOf<String?>(null)
     var progress by mutableStateOf<Progress?>(null)
     var cancelling by mutableStateOf(false)
 
-    /** The Dropbox account's space, asked at most every 15 minutes. */
-    var space by mutableStateOf<Space?>(null)
+    /** Per pair: the space of its Dropbox account (asked at most every 15 minutes) and who is signed in. */
+    var spaces by mutableStateOf(mapOf<String, Space>())
+    var users by mutableStateOf(mapOf<String, String>())
     private var spaceAt = 0L
+    private var usersAt = 0L
+
+    /** A pair signed in again: ask its space and user anew. */
+    fun forget(id: String) {
+        users = users - id
+        spaces = spaces - id
+        spaceAt = 0
+        usersAt = 0
+    }
 
     /** One job at a time, off the main thread. `service` keeps a long one alive in the background. */
     fun run(context: Context, what: String, service: Boolean = false, job: suspend CoroutineScope.() -> Unit) {
@@ -71,7 +86,6 @@ internal object State {
 
     suspend fun refresh(filesDir: String) {
         withContext(Dispatchers.IO) { init(filesDir) }
-        loggedIn = withContext(Dispatchers.IO) { loggedIn() }
         pairs = withContext(Dispatchers.IO) { pairs() }
     }
 
@@ -84,10 +98,23 @@ internal object State {
 
     suspend fun refreshSpace() {
         val now = System.currentTimeMillis()
-        if (!loggedIn || now - spaceAt < 15 * 60 * 1000) return
-        spaceAt = now
-        // Hidden when it fails: the gauge is a courtesy.
-        runCatching { withContext(Dispatchers.IO) { space() } }.onSuccess { space = it }
+        val ids = pairs.map { it.id }
+        val spaceDue = now - spaceAt >= 15 * 60 * 1000
+        // A user that could not be read (offline) is asked again after a minute, not on every refresh.
+        val usersDue = now - usersAt >= 60 * 1000 && ids.any { it !in users }
+        if (ids.isEmpty() || !(spaceDue || usersDue)) return
+        if (spaceDue) spaceAt = now
+        if (usersDue) usersAt = now
+        // Both are hidden when they fail: a courtesy.
+        val (s, u) = withContext(Dispatchers.IO) {
+            val s = if (spaceDue) ids.mapNotNull { id -> runCatching { id to space(id) }.getOrNull() } else emptyList()
+            val u = if (usersDue) {
+                ids.filter { it !in users }.mapNotNull { id -> runCatching { id to accountName(id) }.getOrNull() }
+            } else emptyList()
+            s to u
+        }
+        spaces = spaces + s
+        users = users + u.filter { it.second.isNotEmpty() }
     }
 }
 
@@ -111,14 +138,25 @@ internal fun time(seconds: Long): String =
 
 internal fun size(context: Context, bytes: ULong): String = Formatter.formatFileSize(context, bytes.toLong())
 
-/** Signs in (`again` = a new login for the same account, replacing the old one only when it works). */
-internal fun signIn(context: Context, again: Boolean, clientId: String, clientSecret: String) =
+/**
+ * Signs in. `pairId` null = a new account for the Add page (`State.adding` is set when it is done); else a new login
+ * for that pair, replacing the old one only when it works.
+ */
+internal fun signIn(context: Context, pairId: String?, clientId: String, clientSecret: String) =
     State.run(context, context.getString(R.string.busy_signing_in), service = true) {
         State.signingIn = true
+        State.signingNew = pairId == null
         try {
             val id = clientId.ifBlank { null }
             val secret = clientSecret.ifBlank { null }
-            val login = async(Dispatchers.IO) { if (again) relogin(id, secret) else login(id, secret) }
+            val login = async(Dispatchers.IO) {
+                if (pairId != null) {
+                    relogin(pairId, id, secret)
+                    null
+                } else {
+                    login(id, secret)
+                }
+            }
             while (login.isActive) {
                 val url = withContext(Dispatchers.IO) { loginUrl() }
                 if (url != null) {
@@ -127,11 +165,13 @@ internal fun signIn(context: Context, again: Boolean, clientId: String, clientSe
                 }
                 delay(300)
             }
-            login.await()
+            val added = login.await()
+            if (added != null) State.adding = added else pairId?.let { State.forget(it) }
             State.refresh(context.filesDir.path)
             State.message = context.getString(R.string.signed_in)
         } finally {
             State.signingIn = false
+            State.signingNew = false
         }
     }
 
