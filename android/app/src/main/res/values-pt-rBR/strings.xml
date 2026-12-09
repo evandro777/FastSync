@@ -176,4 +176,8 @@
     <string name="err_no_pair">Esse par de pastas não existe.</string>
     <string name="err_not_saved">Não foi possível salvar a alteração.</string>
     <string name="err_both_fields">Informe o client ID e o client secret, ou nenhum dos dois.</string>
+    <string name="open_web">Abrir no dropbox.com</string>
+    <string name="full_check">Verificar tudo agora</string>
+    <string name="full_check_help">Sincroniza agora e lê a pasta inteira do Dropbox, não só o que mudou. Use se parecer que falta alguma alteração.</string>
+    <string name="speed">%1$s/s</string>
 </resources>

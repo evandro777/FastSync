@@ -176,4 +176,8 @@
     <string name="err_no_pair">No such folder pair.</string>
     <string name="err_not_saved">The change could not be saved.</string>
     <string name="err_both_fields">Enter both the client ID and the client secret, or neither.</string>
+    <string name="open_web">Open on dropbox.com</string>
+    <string name="full_check">Check everything now</string>
+    <string name="full_check_help">Syncs now and reads the whole Dropbox folder, not only what changed. Use it if a change seems to be missing.</string>
+    <string name="speed">%1$s/s</string>
 </resources>

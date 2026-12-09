@@ -203,9 +203,10 @@ private fun SyncProgress() {
             else -> R.string.busy_syncing
         },
     )
+    val speed = if (p != null && p.speed > 0UL) " · " + stringResource(R.string.speed, size(LocalContext.current, p.speed)) else ""
     Text(
-        if (p == null || p.total == 0UL) stringResource(R.string.progress_wait, what)
-        else stringResource(R.string.progress_count, what, p.done.toInt(), p.total.toInt()),
+        (if (p == null || p.total == 0UL) stringResource(R.string.progress_wait, what)
+        else stringResource(R.string.progress_count, what, p.done.toInt(), p.total.toInt())) + speed,
     )
     if (!p?.path.isNullOrEmpty()) Text(p.path, style = MaterialTheme.typography.bodySmall, maxLines = 1)
     OutlinedButton(enabled = !State.cancelling, onClick = {

@@ -176,9 +176,10 @@ fn dropbox_reset(st: u16, v: &Value) -> bool {
     (st == 409 && s(&v["error_summary"]).starts_with("reset")) || (st == 400 && s(v).contains("Invalid \"cursor\""))
 }
 
-impl RemoteChanges for Dropbox {
-    fn start(&mut self) -> Result<String> {
-        let body = json!({"path": "", "recursive": true, "include_deleted": true});
+impl Dropbox {
+    /// A cursor for "now" under `path` (`""` = the whole Dropbox).
+    fn cursor(&self, path: &str) -> Result<String> {
+        let body = json!({"path": path, "recursive": true, "include_deleted": true});
         let (st, v) = self.http.post(
             "https://api.dropboxapi.com/2/files/list_folder/get_latest_cursor",
             &body,
@@ -188,6 +189,46 @@ impl RemoteChanges for Dropbox {
             return fail("dropbox cursor", st, &v);
         }
         Ok(s(&v["cursor"]))
+    }
+
+    /// Every change since `cursor`, with the cursor after them, without waiting.
+    fn since(&self, cursor: &str) -> Result<Poll> {
+        let (mut cursor, mut out) = (cursor.to_string(), Vec::new());
+        loop {
+            let (st, v) = self.http.post(
+                "https://api.dropboxapi.com/2/files/list_folder/continue",
+                &json!({"cursor": cursor}),
+                true,
+            )?;
+            if dropbox_reset(st, &v) {
+                return Ok(Poll::Reset);
+            }
+            if st != 200 {
+                return fail("dropbox changes", st, &v);
+            }
+            out.extend(dropbox_entries(&v));
+            cursor = s(&v["cursor"]);
+            if !v["has_more"].as_bool().unwrap_or(false) {
+                return Ok(Poll::Changes(out, cursor));
+            }
+        }
+    }
+}
+
+/// A Dropbox cursor for "now" under `path` (from the Dropbox root), for a caller that polls by itself: taken before a
+/// listing, so what changes meanwhile is replayed.
+pub fn dropbox_cursor(token: Token, path: &str) -> Result<String> {
+    Dropbox { http: Http::new(token) }.cursor(path)
+}
+
+/// What changed since `cursor`, paths from the Dropbox root, answered at once (no long poll).
+pub fn dropbox_since(token: Token, cursor: &str) -> Result<Poll> {
+    Dropbox { http: Http::new(token) }.since(cursor)
+}
+
+impl RemoteChanges for Dropbox {
+    fn start(&mut self) -> Result<String> {
+        self.cursor("")
     }
 
     fn poll(&mut self, cursor: &str) -> Result<Poll> {
@@ -219,26 +260,11 @@ impl RemoteChanges for Dropbox {
             std::thread::sleep(pause);
             return Ok(Poll::Changes(Vec::new(), cursor.to_string()));
         }
-        let (mut cursor, mut out) = (cursor.to_string(), Vec::new());
-        loop {
-            let (st, v) = self.http.post(
-                "https://api.dropboxapi.com/2/files/list_folder/continue",
-                &json!({"cursor": cursor}),
-                true,
-            )?;
-            if dropbox_reset(st, &v) {
-                return Ok(Poll::Reset);
-            }
-            if st != 200 {
-                return fail("dropbox changes", st, &v);
-            }
-            out.extend(dropbox_entries(&v));
-            cursor = s(&v["cursor"]);
-            if !v["has_more"].as_bool().unwrap_or(false) {
-                std::thread::sleep(pause);
-                return Ok(Poll::Changes(out, cursor));
-            }
+        let polled = self.since(cursor);
+        if matches!(polled, Ok(Poll::Changes(..))) {
+            std::thread::sleep(pause);
         }
+        polled
     }
 
     fn idle(&self) -> Duration {

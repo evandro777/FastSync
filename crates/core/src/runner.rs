@@ -769,13 +769,37 @@ fn sync_once(
     let decision = held.as_ref().and_then(|h| h.decision);
     apply_decision(&mut engine, held.as_ref(), decision);
     let began = Instant::now();
-    let report = engine.full_scan();
+    let key = format!("{:?}|{rules}|{}", acct.excluded, acct.download_only);
+    let (report, cause, cursor, did_full) = scan_once(&mut engine, acct, rc, &key, decision.is_some());
     if report.cancelled {
         return Ok(Status::Paused);
     }
+    // Only a clean run confirms the feed's cursor: a failed path is kept nowhere here, so the next run must see the same
+    // changes again (comparing is safe to repeat).
+    let clean = report.aborted.is_none()
+        && report.failed.is_empty()
+        && report.failed_dirs.is_empty()
+        && !report.has_global_failure();
+    if clean && let Some(c) = cursor {
+        let saved = engine
+            .db
+            .set_meta(ONCE_CURSOR, &c)
+            .and_then(|_| engine.db.set_meta(ONCE_KEY, &key))
+            .and_then(|_| {
+                if did_full {
+                    engine.db.set_meta(ONCE_FULL, &now_secs().to_string())
+                } else {
+                    Ok(())
+                }
+            });
+        // A cursor without its key or time would be read as a stale one: the worst case is one more full scan.
+        if saved.is_err() {
+            let _ = engine.db.del_meta(ONCE_CURSOR);
+        }
+    }
     engine.db.log(
         "scan",
-        "full:rescan",
+        cause,
         Some(began.elapsed().as_millis() as u64),
         &format!("{} {}", report.transferred, report.errors.len()),
     );
@@ -795,6 +819,125 @@ fn sync_once(
         engine.db.del_meta("held").map_err(|e| e.to_string())?;
     }
     Ok(summary(&report))
+}
+
+// A one-shot run's own meta keys (the desktop's `cursor` belongs to a running feed): the Dropbox cursor, what the
+// settings were when it was taken, and when the cloud was last read in full.
+const ONCE_CURSOR: &str = "once:cursor";
+const ONCE_KEY: &str = "once:key";
+const ONCE_FULL: &str = "once:full";
+/// A full scan at least this often, however quiet the feed: the net under anything the feed missed.
+const ONCE_FULL_EVERY: i64 = 24 * 3600;
+
+/// Whether a one-shot run may ask the feed what changed instead of listing the cloud: there is a cursor, it was taken
+/// under the same settings (an unticked folder or new rules need a full look), no stop answer is being carried out, and
+/// the last full scan is recent.
+fn use_feed(cursor: Option<&str>, key_same: bool, answering: bool, last_full: Option<i64>, now: i64) -> bool {
+    cursor.is_some() && key_same && !answering && last_full.is_some_and(|t| (0..ONCE_FULL_EVERY).contains(&(now - t)))
+}
+
+/// `(login remote, folder inside it)` for an account that is an rclone alias of a Dropbox folder (`login:Photos/Sub`),
+/// the only shape whose token and path can be found: anything else is read in full.
+fn dropbox_alias(acct: &Account, rc: &Rclone) -> Option<(String, String)> {
+    if acct.kind != "dropbox" {
+        return None;
+    }
+    let cfg = rc.config_get(&acct.id).ok()?;
+    let (login, dir) = cfg["remote"]
+        .as_str()
+        .filter(|_| cfg["type"] == "alias")?
+        .split_once(':')?;
+    Some((login.to_string(), dir.trim_matches('/').to_string()))
+}
+
+/// The changes of a Dropbox feed for the folder `base` (from the Dropbox root), with paths relative to it. The folder's
+/// own entry and anything outside it are dropped. Dropbox may spell the folder in another case than the alias does.
+fn relative_to(changes: Vec<Change>, base: &str) -> Vec<Change> {
+    let skip = base.split('/').filter(|c| !c.is_empty()).count();
+    let base: Vec<String> = base
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    changes
+        .into_iter()
+        .filter_map(|mut c| {
+            let path = c.path.take()?;
+            let parts: Vec<&str> = path.split('/').collect();
+            let inside = parts.len() > skip && base.iter().zip(&parts).all(|(b, p)| *b == p.to_lowercase());
+            inside.then(|| {
+                c.path = Some(parts[skip..].join("/"));
+                c
+            })
+        })
+        .collect()
+}
+
+/// One feed run: only what the cloud reported plus what changed on the phone. The report of a run that could not finish
+/// (`aborted_local_deletes`, `wants_full`) is for the caller to replace by a full scan.
+fn feed_run<R: Remote>(engine: &mut Engine<R>, changes: Vec<Change>, base: &str) -> Report {
+    let changes: Vec<Change> = relative_to(changes, base)
+        .into_iter()
+        .filter(|c| !engine.feed_echo(c))
+        .collect();
+    let mut i = delta::impact(&changes, &std::collections::HashMap::new(), None, |_| None);
+    respell_dropbox(&engine.db, &mut i.paths);
+    respell_dropbox(&engine.db, &mut i.dirs);
+    let paths = engine.paths_to_sync(Vec::new(), i.paths, true);
+    if paths.is_empty() && i.dirs.is_empty() {
+        return Report::default();
+    }
+    engine.sync_paths_in(&paths, &i.dirs)
+}
+
+/// The scan of a one-shot run: `(report, log cause, cursor to save if the run is clean, was it a full scan)`. A Dropbox
+/// alias with a usable cursor asks the feed; every failure of that falls back to the full scan, so the worst case is the
+/// old behaviour. A new cursor is taken *before* a full scan, so what changes meanwhile is seen next time.
+fn scan_once<R: Remote>(
+    engine: &mut Engine<R>,
+    acct: &Account,
+    rc: &Arc<Rclone>,
+    key: &str,
+    answering: bool,
+) -> (Report, &'static str, Option<String>, bool) {
+    let Some((login, base)) = dropbox_alias(acct, rc) else {
+        return (engine.full_scan(), "full:rescan", None, true);
+    };
+    let token = || -> delta::Token {
+        let (rc, login) = (rc.clone(), login.clone());
+        Box::new(move || rc.token(&login).map(|t| t.0))
+    };
+    let cursor = engine.db.meta(ONCE_CURSOR).ok().flatten();
+    let last_full = engine.db.meta(ONCE_FULL).ok().flatten().and_then(|t| t.parse().ok());
+    let key_same = engine.db.meta(ONCE_KEY).ok().flatten().as_deref() == Some(key);
+    if use_feed(cursor.as_deref(), key_same, answering, last_full, now_secs())
+        && let Some(old) = &cursor
+        && let Ok(Poll::Changes(changes, next)) = delta::dropbox_since(token(), old)
+    {
+        let r = feed_run(engine, changes, &base);
+        if !(r.aborted_local_deletes || r.wants_full) {
+            return (r, "feed", Some(next), false);
+        }
+    }
+    // Dropbox's own root is `""`, not `"/"`.
+    let root = if base.is_empty() {
+        String::new()
+    } else {
+        format!("/{base}")
+    };
+    let cursor = delta::dropbox_cursor(token(), &root).ok();
+    (engine.full_scan(), "full:rescan", cursor, true)
+}
+
+/// Makes the next `run_once` of the account read the whole cloud folder, not only what the feed reports: the way out if
+/// the feed ever misses something. Waits for a run under way.
+pub fn force_full_scan(acct: &Account) -> Result<(), String> {
+    let _one = ONE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let db = open_db(&acct.id)?;
+    for k in [ONCE_CURSOR, ONCE_FULL] {
+        db.del_meta(k).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The unanswered stop of a one-shot account, as `Status::Stopped`, without syncing. Takes no lock and writes
@@ -1999,6 +2142,54 @@ fn poller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_one_shot_run_uses_the_feed_only_with_a_fresh_cursor_under_the_same_settings() {
+        let now = 100_000;
+        assert!(use_feed(Some("c"), true, false, Some(now - 60), now));
+        assert!(!use_feed(None, true, false, Some(now - 60), now), "no cursor");
+        assert!(
+            !use_feed(Some("c"), false, false, Some(now - 60), now),
+            "settings changed"
+        );
+        assert!(
+            !use_feed(Some("c"), true, true, Some(now - 60), now),
+            "a stop answer is carried out"
+        );
+        assert!(!use_feed(Some("c"), true, false, None, now), "no full scan yet");
+        assert!(
+            !use_feed(Some("c"), true, false, Some(now - ONCE_FULL_EVERY), now),
+            "a day old"
+        );
+        assert!(
+            !use_feed(Some("c"), true, false, Some(now + 5), now),
+            "a clock set back"
+        );
+    }
+
+    #[test]
+    fn feed_paths_are_made_relative_to_the_pairs_folder() {
+        let at = |p: &str, removed| Change {
+            path: Some(p.into()),
+            removed,
+            ..Default::default()
+        };
+        let got = relative_to(
+            vec![
+                at("Photos/Sub", false),
+                at("Photos/sub/a.txt", false),
+                at("photos/SUB/x/b.txt", true),
+                at("Photos/Other/c.txt", false),
+                at("Photos", false),
+            ],
+            "Photos/Sub",
+        );
+        let paths: Vec<_> = got.iter().map(|c| c.path.clone().unwrap()).collect();
+        assert_eq!(paths, ["a.txt", "x/b.txt"]);
+        assert!(got[1].removed, "deletions are kept");
+        let all = relative_to(vec![at("a/b.txt", false)], "");
+        assert_eq!(all[0].path.as_deref(), Some("a/b.txt"));
+    }
 
     #[test]
     fn only_a_wall_clock_far_ahead_means_it_slept() {

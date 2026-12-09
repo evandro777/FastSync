@@ -73,13 +73,17 @@ It has never been run in anger: the first PR is its real test.
   translation (tried: a release built without one, the phone would show English there); the `check` job of `android.yml`
   compares the two lists of names. FastSync's own
   errors are `Failure` variants Kotlin translates (`Throwable.text`); `Failure::Message` is raw rclone/OS text, shown as is.
+- **Quick runs:** `run_once` asks Dropbox's change feed instead of listing the folder (cursor in the pair's DB, a full
+  scan at least daily or when settings change; details in `docs/ENGINE.md`, "One-shot sync"). Look for the log's `feed`
+  vs `full:rescan` scan rows when testing; untested against a real Dropbox. The Edit page's "Check everything now"
+  (`force_full_scan`) forgets the cursor and then runs Sync now. "Open on dropbox.com" is `web_url` (`web::dropbox_url`).
+  The progress line's speed is `Rclone::speed` of the running pair's id (`RUNNING`), asked on every `progress()` poll.
 - Release builds are not minified: the UniFFI bindings and JNA load the library by reflection.
 - Dropbox login: `Rclone::login` with rclone's callback on `127.0.0.1:53682`, opened in the phone's browser. The embedded
   client ID is used only when CI passes `FASTSYNC_DROPBOX_CLIENT_ID`; a local build uses rclone's shared one.
 
 ## Not done
 
-Drive/OneDrive/MEGA, SD cards, instant sync, a quick check for changes instead of a full listing on every run (the
-desktop's delta feeds), Browse cloud, share links, editing a pair's phone or cloud folder (remove and add again), a test
+Drive/OneDrive/MEGA, SD cards, instant sync, Browse cloud, share links, editing a pair's phone or cloud folder (remove and add again), a test
 for the Kotlin, untested on a phone: the space gauge through the alias login, sign-in with an own client ID, the tile,
 a real run of the APK scan in `virustotal.yml`, a run of `android.yml` and a signed APK on a real phone over a previous one.

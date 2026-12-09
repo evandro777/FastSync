@@ -1,6 +1,7 @@
 package io.github.evandro777.fastsync
 
 import android.Manifest
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -212,6 +213,29 @@ internal fun EditPage(id: String) {
         }
         item { OutlinedButton(onClick = { State.page = Page.Folders(id) }) { Text(stringResource(R.string.choose_folders)) } }
         item { OutlinedButton(onClick = { State.page = Page.Trash(id) }) { Text(stringResource(R.string.open_trash)) } }
+        item {
+            OutlinedButton(onClick = {
+                State.scope.launch {
+                    runCatching {
+                        val url = withContext(Dispatchers.IO) { webUrl(id) }
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    }.onFailure { State.message = it.text(context) }
+                }
+            }) { Text(stringResource(R.string.open_web)) }
+        }
+        item {
+            OutlinedButton(enabled = idle && !pair.paused, onClick = {
+                State.scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { forceFullScan(id) } }
+                        .onFailure { State.message = it.text(context) }
+                        .onSuccess {
+                            State.page = Page.Main
+                            syncNow(context, pair)
+                        }
+                }
+            }) { Text(stringResource(R.string.full_check)) }
+            Text(stringResource(R.string.full_check_help), style = MaterialTheme.typography.bodySmall)
+        }
         item { Text(stringResource(R.string.edit_note), style = MaterialTheme.typography.bodySmall) }
         item {
             TextButton(enabled = idle, onClick = { confirmRemove = true }) {

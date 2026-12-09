@@ -16,6 +16,7 @@ use fastsync_core::{
     rclone::Rclone,
     runner::{self, Decision, Status},
     settings::{self, Settings},
+    web,
 };
 
 uniffi::setup_scaffolding!();
@@ -111,6 +112,8 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub path: String,
+    /// Bytes per second while files move; 0 when unknown.
+    pub speed: u64,
 }
 
 #[derive(uniffi::Enum)]
@@ -191,6 +194,8 @@ static LOGIN_CANCELLED: AtomicBool = AtomicBool::new(false);
 static BUSY: Mutex<()> = Mutex::new(());
 /// The run holding `BUSY` is the background one (`sync_all`): see `cancel_background_sync`.
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// The pair `run` is syncing now (its id is the stats group `progress` asks for the speed).
+static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 /// `None` instead of waiting: a screen action queued behind a background run would spin for minutes, and its Cancel
 /// would stop the other run.
@@ -580,7 +585,10 @@ fn run_counted(acct: &Account, rc: &Arc<Rclone>) -> PairRun {
 
 fn run(acct: &Account, rc: &Arc<Rclone>) -> SyncResult {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-    let result = match runner::run_once(acct, rc, CANCEL.clone(), PROGRESS.clone()) {
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(acct.id.clone());
+    let status = runner::run_once(acct, rc, CANCEL.clone(), PROGRESS.clone());
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let result = match status {
         Status::Idle(_) => SyncResult::Done,
         Status::Paused => SyncResult::Cancelled,
         // `pairs` has the details.
@@ -638,12 +646,41 @@ pub fn progress() -> Progress {
         Phase::Compare => "compare",
         Phase::Transfer => "transfer",
     };
+    // The stats group of a transfer is its pair's id. Limited to 5 s inside `speed`.
+    let speed = match (
+        p.phase,
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        rclone(),
+    ) {
+        (Phase::Transfer, Some(id), Ok(rc)) => rc.speed(&id).unwrap_or(0.0) as u64,
+        _ => 0,
+    };
     Progress {
         phase: phase.into(),
         done: p.done as u64,
         total: p.total as u64,
         path: p.path,
+        speed,
     }
+}
+
+/// Makes the next sync of the pair read the whole Dropbox folder instead of asking what changed.
+#[uniffi::export]
+pub fn force_full_scan(id: String) -> Result<(), Failure> {
+    let _busy = busy()?;
+    runner::force_full_scan(&pair(&id)?)?;
+    Ok(())
+}
+
+/// The pair's Dropbox folder on dropbox.com.
+#[uniffi::export]
+pub fn web_url(id: String) -> Result<String, Failure> {
+    let cfg = rclone()?.config_get(&pair(&id)?.id)?;
+    let cloud = cfg["remote"]
+        .as_str()
+        .and_then(|r| r.strip_prefix(&format!("{LOGIN}:")))
+        .ok_or(Failure::NoSuchPair)?;
+    Ok(web::dropbox_url(cloud, true))
 }
 
 /// Answers a stopped sync: delete the files (`true`) or restore them. The next `sync` carries it out.
