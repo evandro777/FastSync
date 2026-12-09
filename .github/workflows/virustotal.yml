@@ -1,11 +1,11 @@
 name: VirusTotal
 
-# Scans the release assets once the AppImage or the Flatpak workflow has finished (each adds its own asset).
+# Scans the release assets once the AppImage, Flatpak or Android workflow has finished (each adds its own asset).
 # Separate from the release pipeline on purpose: if this breaks, the release is unaffected.
 # The release is created with GITHUB_TOKEN, which does not fire `release` events, hence workflow_run.
 on:
   workflow_run:
-    workflows: [AppImage, Flatpak]
+    workflows: [AppImage, Flatpak, Android]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -31,7 +31,8 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Up to three files, each waiting up to 10 minutes for its scan.
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
@@ -42,13 +43,33 @@ jobs:
           TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
           WORKFLOW: ${{ github.event.workflow_run.name }}
         run: |
-          # The workflow that just finished says which asset to scan; a manual run scans both.
+          # The workflow that just finished says which asset is always scanned (a rerun replaces its line), a manual run
+          # scans every asset. So is any other asset of the release that has no line yet: the three workflows finish
+          # minutes apart and GitHub keeps only one run waiting per concurrency group, so a run can be dropped, and the
+          # next one catches up.
           case "$WORKFLOW" in
-            AppImage) patterns=(--pattern "FastSync-*.AppImage") ;;
-            Flatpak) patterns=(--pattern "FastSync-*.flatpak") ;;
-            *) patterns=(--pattern "FastSync-*.AppImage" --pattern "FastSync-*.flatpak") ;;
+            AppImage) own="FastSync-*.AppImage" ;;
+            Flatpak) own="FastSync-*.flatpak" ;;
+            Android) own="FastSync-*.apk" ;;
+            *) own="FastSync-*" ;;
           esac
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" "${patterns[@]}" --dir assets
+          notes=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body)
+          for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'); do
+            case "$name" in
+              FastSync-*.AppImage | FastSync-*.flatpak | FastSync-*.apk) ;;
+              *) continue ;; # the .zsync file and the like
+            esac
+            case "$name" in
+              $own) ;;
+              *) printf '%s\n' "$notes" | sed -n '/<!-- vt -->/,/<!-- \/vt -->/p' | grep -q -F "**$name**" && continue ;;
+            esac
+            echo "$name"
+          done > want.txt
+          [ -s want.txt ] || { echo "nothing to scan"; exit 0; }
+          mkdir assets
+          while read -r name; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir assets
+          done < want.txt
           : > report.md
           bad=0
           for file in assets/*; do

@@ -60,7 +60,8 @@ The long per-module notes that used to sit in `AGENTS.md` (moved verbatim). Read
 
 ## One-shot sync (`runner::run_once`, for Android)
 
-- One full scan on the calling thread, one at a time per process: no watcher, feed, retry list, cursor or progress. `Status::Paused` means cancelled.
+- One full scan on the calling thread, one at a time per process: no watcher, feed, retry list or cursor. `Status::Paused` means cancelled. The caller passes the engine's `progress` and reads it from another thread (no speed). The engine's cancel lets running transfers finish; the Android Cancel also stops them (`Rclone::stop_group` with the pair's id), so they fail like a dropped network and may leave "context canceled" rows in the log. A single listing call under way is not stopped.
+- `held_status` reads an unanswered stop without syncing, through a read-only connection and no lock, so a screen can ask during a run. The Android bridge takes "last sync" from the log's last `scan` row, so a run that fails before the scan leaves the older time.
 - A stop is saved in `meta` `held` like the runner's. While it is unanswered nothing is listed or moved. `resolve_held` stores the answer inside that hold, so a new stop starts unanswered and an answer never waits for a future stop. A Restore that is not carried out stays and is tried again.
 - A folder pair is an account whose rclone remote `<id>:` is an `alias` of `login:folder` (`Rclone::create_alias`). Remove a pair with `config_delete` on the alias only. The login's name must be one `accounts::new_id` cannot make.
 - `run_once` never reads Dropbox symlinks (the alias has no token): one arrives as an empty file, and editing that file would upload it over the cloud's link.

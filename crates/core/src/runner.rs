@@ -725,12 +725,12 @@ fn apply_decision<R: Remote>(engine: &mut Engine<R>, held: Option<&Held>, decisi
 /// One `run_once` or `resolve_held` at a time: an answer must not land between a run's report and the hold it saves.
 static ONE_SHOT: Mutex<()> = Mutex::new(());
 
-/// One full sync on the calling thread, for where no worker can stay running (Android): no watcher, feed, timers or
-/// progress. A stopped run holds the account until `resolve_held`; until then nothing is listed or moved. The account's
+/// One full sync on the calling thread, for where no worker can stay running (Android): no watcher, feed or timers.
+/// `progress` is the engine's, for another thread to read. A stopped run holds the account until `resolve_held`; until then nothing is listed or moved. The account's
 /// rclone remote is `<id>:`, and it may be an `alias` of a cloud folder. `Status::Paused` means cancelled.
-pub fn run_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Status {
+pub fn run_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>, progress: Arc<Mutex<Progress>>) -> Status {
     let _one = ONE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync_once(acct, rc, cancel)));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync_once(acct, rc, cancel, progress)));
     match run {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => Status::Error(e),
@@ -738,7 +738,12 @@ pub fn run_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> St
     }
 }
 
-fn sync_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Result<Status, String> {
+fn sync_once(
+    acct: &Account,
+    rc: &Arc<Rclone>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Progress>>,
+) -> Result<Status, String> {
     let (root, db) = open_account(acct)?;
     let _lock = claim_folder(&root, &db)?;
     let rules = read_rules(&root)?;
@@ -759,6 +764,7 @@ fn sync_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Resul
     let mut engine = Engine::new(root, remote, db);
     configure(&mut engine, acct);
     engine.cancel = cancel;
+    engine.progress = progress;
     engine.ignore = Rules::parse(&rules);
     let decision = held.as_ref().and_then(|h| h.decision);
     apply_decision(&mut engine, held.as_ref(), decision);
@@ -789,6 +795,13 @@ fn sync_once(acct: &Account, rc: &Arc<Rclone>, cancel: Arc<AtomicBool>) -> Resul
         engine.db.del_meta("held").map_err(|e| e.to_string())?;
     }
     Ok(summary(&report))
+}
+
+/// The unanswered stop of a one-shot account, as `Status::Stopped`, without syncing. Takes no lock and writes
+/// nothing, so a screen may ask while a run is under way.
+pub fn held_status(acct: &Account) -> Option<Status> {
+    let db = Db::open_read(&account_dir(&acct.id)?.join("state.db"))?;
+    Held::load(&db).filter(|h| h.decision.is_none()).map(|h| h.status())
 }
 
 /// The answer to a stopped `run_once`, carried out by the next one. Nothing to answer, or "Restore" on a download-only

@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Builds the debug APK. Needs ANDROID_HOME, ANDROID_NDK_HOME, Go, cargo-ndk and the aarch64-linux-android Rust target.
+# Builds the APK: debug (the default) or `release`, which CI signs with FASTSYNC_KEYSTORE and FASTSYNC_KEYSTORE_PASSWORD.
+#   android/build.sh [debug|release]
+# Needs ANDROID_HOME, ANDROID_NDK_HOME, Go, cargo-ndk and the aarch64-linux-android Rust target.
 # Everything built goes to ~/.cache/fastsync-android, outside the repo (and Dropbox).
 set -euo pipefail
+
+kind=${1:-debug}
+case "$kind" in debug | release) ;; *) echo "usage: $0 [debug|release]" >&2; exit 1 ;; esac
 
 here="$(cd "$(dirname "$0")" && pwd)"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/fastsync-android"
@@ -17,5 +22,5 @@ cargo run --release --locked --bin uniffi-bindgen -- generate \
     --language kotlin --out-dir "$cache/uniffi" --no-format
 
 cd "$here"
-./gradlew --project-cache-dir "$cache/gradle-project" assembleDebug
-echo "$cache/gradle/app/outputs/apk/debug/app-debug.apk"
+./gradlew --project-cache-dir "$cache/gradle-project" "assemble${kind^}"
+echo "$cache/gradle/app/outputs/apk/$kind/app-$kind.apk"

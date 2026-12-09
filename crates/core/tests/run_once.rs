@@ -10,7 +10,7 @@ use std::{
 use fastsync_core::{
     accounts::Account,
     rclone::{Rclone, available},
-    runner::{Decision, Status, resolve_held, run_once},
+    runner::{Decision, Status, held_status, resolve_held, run_once},
     settings::{data_dir, set_data_dir},
 };
 
@@ -48,7 +48,7 @@ fn one_shot_syncs_hold_a_mass_delete_until_answered() {
         local: local.to_string_lossy().into_owned(),
         ..Account::default()
     };
-    let run = || run_once(&acct, &rc, Arc::new(AtomicBool::new(false)));
+    let run = || run_once(&acct, &rc, Arc::new(AtomicBool::new(false)), Default::default());
     let write_all = || {
         for i in 0..12 {
             fs::write(local.join(format!("f{i:02}.txt")), format!("file {i}")).unwrap();
@@ -73,6 +73,7 @@ fn one_shot_syncs_hold_a_mass_delete_until_answered() {
     let st = run();
     assert!(matches!(st, Status::Stopped(8, ..)), "{st:?}");
     assert_eq!(count(&docs), 13);
+    assert!(matches!(held_status(&acct), Some(Status::Stopped(8, ..))));
 
     // Held: nothing moves, not even a new file.
     fs::write(local.join("new.txt"), "new").unwrap();
@@ -80,9 +81,11 @@ fn one_shot_syncs_hold_a_mass_delete_until_answered() {
     assert_eq!(count(&docs), 13, "a held account synced");
 
     resolve_held(&acct, Decision::Restore).unwrap();
+    assert_eq!(held_status(&acct), None, "an answered stop still asks");
     let st = run();
     assert!(matches!(st, Status::Idle(_)), "{st:?}");
     assert_eq!((count(&local), count(&docs)), (14, 14));
+    assert_eq!(held_status(&acct), None);
 
     // "Delete them" covers what the card showed, not what vanished afterwards.
     remove(8);

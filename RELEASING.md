@@ -1,6 +1,6 @@
 # Releasing
 
-Releases are Git tags. CI builds the AppImage (+ `.zsync`) and the Flatpak, publishes the signed Flatpak remote and the landing page to GitHub Pages, and attaches both to the GitHub release; VirusTotal then scans each and adds its report to the notes.
+Releases are Git tags. CI builds the AppImage (+ `.zsync`), the Flatpak and the signed Android APK, publishes the signed Flatpak remote and the landing page to GitHub Pages, and attaches the three to the GitHub release; VirusTotal then scans each and adds its report to the notes. The APK has the version of `Cargo.toml` (its `versionCode` is `major*10000 + minor*100 + patch`, so keep minor and patch below 100).
 
 1. Pick the version (`0.2.0`). Update:
     - [Cargo.toml](./Cargo.toml) → `version`
@@ -17,7 +17,9 @@ Releases are Git tags. CI builds the AppImage (+ `.zsync`) and the Flatpak, publ
 
 5. The `Flatpak` workflow checks that the tag equals the `Cargo.toml` version and that the metainfo has the `<release>` entry, builds the bundle, and publishes `*-x86_64.flatpak` on the release page.
     - The `AppImage` workflow adds `*-x86_64.AppImage`, and its `.zsync` (delta updates) to the same release (it waits up to 30 min for the release to exist).
-6. Smoke-test the downloaded AppImage on a clean user, and the Flatpak: `flatpak update` from the previous version should offer the new one.
+    - The `Android` workflow checks the same, builds and signs `FastSync-<version>-arm64.apk` and adds it too. It fails the tag if the two Android secrets (below) are missing.
+6. Smoke-test the downloaded AppImage on a clean user, and the Flatpak: `flatpak update` from the previous version should offer the new one. Install the APK **over the previous release** (no uninstall): that proves it has the same key.
+7. To try a signed APK before tagging, run the `Android` workflow by hand (Actions → Android → Run workflow, from `master`): it builds the signed release and keeps it as an artifact, without publishing anything.
 
 ## Notes
 
@@ -46,6 +48,16 @@ Actions and settings, that needs to be done once.
     - Secret: Paste the contents of the private key, whole file, from `-----BEGIN PGP PRIVATE KEY BLOCK-----` to the `END` line, as the secret's value
     - **Never commit the private file!** GitHub will not show the secret again, so keep a private backup (a password manager); if the key is lost, a new key breaks every user's existing remote and they must re-add it.
 
+### Android signing key
+
+- In terminal: `android/new-keystore.sh` (needs `keytool` and `openssl`). It writes `fastsync-release.jks` and two text files to `~/.local/share/fastsync-android-signing/`, and refuses a path inside the repository or Dropbox.
+- Settings → Secrets and variables → Actions → New repository secret, once for each of:
+    - `ANDROID_KEYSTORE_B64`: the contents of `ANDROID_KEYSTORE_B64.txt`
+    - `ANDROID_KEYSTORE_PASSWORD`: the contents of `ANDROID_KEYSTORE_PASSWORD.txt`
+- **Back up the whole folder in a private place (a password manager).** Android installs an update only when it is signed with the same key as the installed app: lose the key and every user must uninstall FastSync (which wipes its login and folder pairs) before installing a release signed with a new one. Nothing can recover it from GitHub, which never shows a secret again.
+- Never commit the key. A debug build (what the local `android/build.sh` makes) has another key: installing a release over it needs an uninstall first.
+- The Dropbox client secrets of the next section are used by this build too.
+
 ### Embedded OAuth client (Google Drive, Dropbox and OneDrive)
 
 Optional. The AppImage and Flatpak builds bake in the project's own client IDs, so users do not share rclone's rate-limited one. Without these secrets the builds still work and fall back to rclone's shared ID. How to create the IDs: [`docs/OWN-CLIENT-ID.md`](docs/OWN-CLIENT-ID.md).
@@ -54,7 +66,7 @@ Optional. The AppImage and Flatpak builds bake in the project's own client IDs, 
     - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
     - `DROPBOX_CLIENT_ID`, `DROPBOX_CLIENT_SECRET`
     - `ONEDRIVE_CLIENT_ID`, `ONEDRIVE_CLIENT_SECRET` (the Azure secret **expires**, at most after 24 months: note the date, create a new one and release again before it does)
-- `appimage.yml` and `flatpak.yml` pass them to the build as `FASTSYNC_*` environment variables (read with `option_env!` in `crates/core/src/rclone.rs`). Secrets are empty on PRs from forks, so those builds use the shared ID.
+- `appimage.yml`, `flatpak.yml` and `android.yml` (Dropbox only) pass them to the build as `FASTSYNC_*` environment variables (read with `option_env!` in `crates/core/src/rclone.rs`). Secrets are empty on PRs from forks, so those builds use the shared ID.
 - A user's own ID in the Add account dialog always wins over the embedded one.
 - The secret is readable inside the binary (`strings`). It cannot read anyone's files, but all users share its quota; Google's unverified app is also capped at 100 users and shows the "unverified app" warning (Dropbox: 500 users until production approval).
 - Rotated a secret? Update it here and release again: older builds keep the old one.

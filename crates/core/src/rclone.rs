@@ -468,6 +468,11 @@ impl Rclone {
     }
 
     /// `group` (the account id) keeps `speed` per account: `core/stats` otherwise adds every account together.
+    /// Stops the calls of a stats group that are running now: each fails with "context canceled".
+    pub fn stop_group(&self, group: &str) {
+        let _ = self.call("job/stopgroup", json!({"group": group}));
+    }
+
     pub fn copyfile(&self, group: &str, src_fs: &str, src: &str, dst_fs: &str, dst: &str) -> Result<()> {
         self.call(
             "operations/copyfile",

@@ -104,6 +104,21 @@ It uses the fontconfig, xkbcommon and X11 libraries already on your system, and 
 
 The AppImage does not update itself, but it has update information built in, so a tool such as [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`appimageupdatetool FastSync-*.AppImage`), [Gear Lever](https://github.com/mijorus/gearlever) or [AppManager](https://github.com/kem-a/AppManager) downloads only the changed parts of the next release.
 
+## Android
+
+A small Android app for the same two-way sync, for **Dropbox** only. Each pair is one Dropbox folder and one folder in the phone's own storage (not an SD card). It uses the same engine, delete guard and local trash as the desktop app.
+
+Download `FastSync-<version>-arm64.apk` from [Releases](https://github.com/evandro777/FastSync/releases) and open it (Android asks you to allow installing from your browser or file manager). It needs a 64-bit ARM phone with Android 11 or later. A new release installs over the old one; the APK is signed with one key kept by the project.
+
+- **Allow access to all files** when the app asks. Without it Android hides files that other apps made, so the app refuses to sync.
+- Sign in to Dropbox, then **Add folder pair**: open the Dropbox folder, choose a phone folder that is new or empty, and the files are merged both ways. Removing a pair keeps the files on both sides.
+- **Sync now** syncs one pair with a progress line and a Cancel button. **Background sync** (Off, 15 min, 1 hour or 6 hours, optionally only on Wi-Fi or while charging) is off until you turn it on. Android spaces and cuts background runs to save battery, so intervals are approximate; on some phones (Samsung) add FastSync to "Never sleeping apps" if runs stop.
+- Notifications: a stopped deletion, a failed sync, lost file access, and (quietly, on its own channel you can turn off) the files a background run changed.
+- **The delete guard** stops a sync that looks like a mistake and asks you in the app (**Delete them** or **Restore**). It stops a pair of 3 to 9 files only when all of them would go, a pair of 10 or more when over half would, and any folder of 10 or more when all its files would. Smaller deletions sync as you made them: a file you delete on the phone is deleted in Dropbox, which keeps it for a while ("Deleted files" on dropbox.com). A file deleted in Dropbox is moved out of the phone folder into its hidden `.fastsync/trash`.
+- Known limits: if you uninstall the app (or switch to a build with another key) its login and pairs are lost, and a phone folder that already has files cannot be added again. Delete the phone folder itself (it holds a hidden `.fastsync` folder, so one that looks empty is not) or pick a new folder name: Dropbox has the copy. There is no "sign in again" yet if Dropbox revokes the login. English only for now.
+
+Notes for developers: [`android/AGENTS.md`](android/AGENTS.md).
+
 ## Browse cloud (view on demand)
 
 > [!WARNING]
@@ -157,7 +172,7 @@ Good to know:
 
 ## Contributing and releases
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) to build, test and send a change, and [`RELEASING.md`](RELEASING.md) for how a release is cut. CI (format, clippy, tests, MSRV, packaging checks, and the AppImage and Flatpak builds) runs on every pull request.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) to build, test and send a change, and [`RELEASING.md`](RELEASING.md) for how a release is cut. CI (format, clippy, tests, MSRV, packaging checks, and the AppImage, Flatpak and Android builds) runs on every pull request.
 
 ## License
 
