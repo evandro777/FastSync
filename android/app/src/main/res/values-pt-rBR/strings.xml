@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same names as values/strings.xml. Terms follow the desktop app (dev/gen_po.py). -->
+<resources>
+    <!-- What is running -->
+    <string name="busy_starting">Iniciando</string>
+    <string name="busy_syncing">Sincronizando</string>
+    <string name="busy_adding">Adicionando</string>
+    <string name="busy_removing">Removendo</string>
+    <string name="busy_saving">Salvando</string>
+    <string name="busy_signing_in">Aguardando o login no navegador</string>
+    <string name="busy_title">O FastSync está trabalhando</string>
+
+    <!-- Main page -->
+    <string name="settings">Configurações</string>
+    <string name="need_files_access">O FastSync precisa de acesso a todos os arquivos para sincronizar pastas.</string>
+    <string name="allow_access">Permitir acesso</string>
+    <string name="sign_in">Entrar no Dropbox</string>
+    <string name="cancel_sign_in">Cancelar login</string>
+    <string name="own_client">Usar meu próprio client ID</string>
+    <string name="client_id">Client ID</string>
+    <string name="client_secret">Client secret</string>
+    <string name="own_client_help">Um app próprio do Dropbox evita o limite de uso que todos os usuários do login do rclone dividem. Veja docs/OWN-CLIENT-ID.md no projeto.</string>
+    <string name="signed_in">Login feito.</string>
+    <string name="no_folders">Nenhuma pasta ainda.</string>
+    <string name="add_pair">Adicionar par de pastas</string>
+    <string name="access_off">O acesso a todos os arquivos está desativado.</string>
+
+    <!-- Folder pair card -->
+    <string name="dropbox_folder">Dropbox: %1$s</string>
+    <string name="never_synced">Nunca sincronizado</string>
+    <string name="last_sync">Última sincronização: %1$s</string>
+    <string name="last_sync_errors">Última sincronização: %1$s, arquivos com falha: %2$d</string>
+    <string name="paused">Pausado</string>
+    <string name="download_only">Somente download</string>
+    <string name="stopped">Parado: isso apagaria %1$d de %2$d arquivos.</string>
+    <string name="stopped_download_only">O Dropbox não tem mais esses arquivos. Apague-os aqui também (eles vão para a lixeira) ou deixe este par parado.</string>
+    <string name="restore">Restaurar</string>
+    <string name="delete_them">Apagar</string>
+    <string name="sync_now">Sincronizar agora</string>
+    <string name="resume">Retomar</string>
+    <string name="log">Atividade</string>
+    <string name="edit">Editar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="cancelling">Cancelando…</string>
+    <string name="back">Voltar</string>
+
+    <!-- Progress and results -->
+    <string name="p_cloud">Listando o Dropbox</string>
+    <string name="p_local">Lendo a pasta do celular</string>
+    <string name="p_compare">Comparando</string>
+    <string name="progress_wait">%1$s…</string>
+    <string name="progress_count">%1$s: %2$d de %3$d</string>
+    <string name="result_done">Atualizado.</string>
+    <string name="result_cancelled">Cancelado.</string>
+    <plurals name="changes">
+        <item quantity="one">%d arquivo alterado</item>
+        <item quantity="other">%d arquivos alterados</item>
+    </plurals>
+    <plurals name="conflicts">
+        <item quantity="one">%d conflito: as duas cópias foram mantidas</item>
+        <item quantity="other">%d conflitos: as duas cópias foram mantidas</item>
+    </plurals>
+
+    <!-- Space in Dropbox -->
+    <string name="space_used">Dropbox: %1$s de %2$s em uso (%3$d%%)</string>
+    <string name="space_used_only">Dropbox: %1$s em uso</string>
+    <string name="space_almost_full">Quase cheio</string>
+    <string name="space_full">Cheio</string>
+
+    <!-- Add page -->
+    <string name="phone_none">Nenhuma pasta do celular escolhida (ela deve estar vazia).</string>
+    <string name="phone_chosen">Celular: %1$s</string>
+    <string name="choose_phone">Escolher pasta do celular</string>
+    <string name="phone_outside">Escolha uma pasta no armazenamento do próprio celular.</string>
+    <string name="cloud_open">Abra a pasta do Dropbox para sincronizar:</string>
+    <string name="sync_this">Sincronizar esta pasta</string>
+    <string name="no_subfolders">Nenhuma pasta aqui.</string>
+    <string name="add_download_only">Somente download do Dropbox (a pasta do celular espelha o Dropbox)</string>
+
+    <!-- Log page -->
+    <string name="log_title">Atividade: %1$s</string>
+    <string name="log_empty">Nada ainda.</string>
+    <string name="k_up">Enviado</string>
+    <string name="k_down">Baixado</string>
+    <string name="k_trash">Movido para a lixeira</string>
+    <string name="k_delcloud">Apagado no Dropbox</string>
+    <string name="k_conflict">Conflito: as duas cópias foram mantidas</string>
+    <string name="k_error">Erro</string>
+    <string name="k_stopped">Parado</string>
+    <string name="k_move">Movido</string>
+    <string name="k_movedir">Pasta movida</string>
+    <string name="stop_folder">Todos os arquivos em %1$s</string>
+    <string name="stop_share">Mais da metade dos arquivos</string>
+
+    <!-- Edit page -->
+    <string name="edit_title">Editar: %1$s</string>
+    <string name="edit_download_only_help">A pasta do celular espelha o Dropbox, que nunca é alterado. O que existe só no celular, e as edições feitas nele, são substituídos pela cópia do Dropbox na próxima sincronização.</string>
+    <string name="edit_paused_help">Um par pausado é ignorado por todas as sincronizações.</string>
+    <string name="choose_folders">Escolher pastas para sincronizar</string>
+    <string name="open_trash">Lixeira</string>
+    <string name="edit_note">Para usar outra pasta do celular ou do Dropbox, remova este par e adicione-o de novo. Os arquivos continuam.</string>
+    <string name="download_only_title">Ativar somente download?</string>
+    <string name="download_only_text">Na próxima sincronização, os arquivos que existem só neste celular vão para a lixeira, e as edições feitas aqui são substituídas pela cópia do Dropbox.</string>
+    <string name="turn_on">Ativar</string>
+    <string name="remove">Remover</string>
+    <string name="remove_title">Remover este par de pastas?</string>
+    <string name="remove_text">Os arquivos continuam no celular e no Dropbox. Eles apenas deixam de ser sincronizados.</string>
+
+    <!-- Folders page -->
+    <string name="folders_title">Pastas para sincronizar</string>
+    <string name="folders_help">Desmarque as pastas que você não quer no celular. Pastas novas são sincronizadas por padrão.</string>
+    <string name="untick_title">Parar de sincronizar esta pasta?</string>
+    <string name="untick_text">O que foi sincronizado de %1$s vai para a lixeira da pasta do celular na próxima sincronização. Continua no Dropbox.</string>
+    <string name="untick_confirm">Parar de sincronizar</string>
+
+    <!-- Trash page -->
+    <string name="trash_title">Lixeira: %1$s</string>
+    <plurals name="trash_summary">
+        <item quantity="one">%1$d arquivo, %2$s</item>
+        <item quantity="other">%1$d arquivos, %2$s</item>
+    </plurals>
+    <string name="trash_help">Arquivos que uma sincronização removeu da pasta do celular ou substituiu. São apagados de vez após o número de dias definido em Configurações. Um arquivo restaurado que o Dropbox não tem mais é enviado de novo na próxima sincronização.</string>
+    <string name="trash_nothing">A lixeira está vazia.</string>
+    <string name="trash_shown">Mostrando os %1$d mais recentes.</string>
+    <string name="trash_empty">Esvaziar lixeira</string>
+    <string name="trash_empty_title">Esvaziar a lixeira?</string>
+    <string name="trash_empty_text">Esses arquivos serão apagados de vez.</string>
+    <string name="trash_empty_confirm">Esvaziar</string>
+    <string name="restored">Restaurado.</string>
+
+    <!-- Settings page -->
+    <string name="bg_title">Sincronização em segundo plano</string>
+    <string name="bg_off">Desligada</string>
+    <string name="bg_15">15 min</string>
+    <string name="bg_60">1 hora</string>
+    <string name="bg_360">6 horas</string>
+    <string name="bg_wifi">Somente Wi-Fi</string>
+    <string name="bg_charging">Somente carregando</string>
+    <string name="bg_battery">Não com a bateria fraca</string>
+    <string name="transfers_title">Arquivos transferidos ao mesmo tempo: %1$d</string>
+    <string name="trash_days_title">Manter arquivos na lixeira</string>
+    <string name="days_7">7 dias</string>
+    <string name="days_30">30 dias</string>
+    <string name="days_90">90 dias</string>
+    <string name="days_365">1 ano</string>
+    <string name="days_forever">Para sempre</string>
+    <string name="account_title">Conta do Dropbox</string>
+    <string name="relogin_help">Entre de novo se o Dropbox não aceitar mais o login, ou para usar seu próprio client ID. Use a mesma conta do Dropbox: uma conta diferente faria os pares parecerem ter seus arquivos apagados.</string>
+    <string name="relogin">Entrar de novo</string>
+
+    <!-- Notifications and the tile -->
+    <string name="ch_alerts">Problemas de sincronização</string>
+    <string name="ch_synced">Arquivos sincronizados</string>
+    <string name="n_access_title">Sincronização desligada</string>
+    <string name="n_access_text">O FastSync não tem mais acesso a todos os arquivos.</string>
+    <string name="n_synced_title">%1$s sincronizada</string>
+    <string name="n_stopped_title">%1$s: exclusão interrompida</string>
+    <string name="n_stopped_text">Abra o FastSync para apagar ou restaurar.</string>
+    <string name="n_failed_title">%1$s: falha na sincronização</string>
+    <string name="n_worker_failed">Falha na sincronização</string>
+    <plurals name="n_conflict_title">
+        <item quantity="one">%1$s: %2$d conflito</item>
+        <item quantity="other">%1$s: %2$d conflitos</item>
+    </plurals>
+    <string name="tile_label">Sincronizar agora</string>
+    <string name="n_conflict_text">As duas cópias foram mantidas; a mais antiga foi renomeada. A atividade mostra quais arquivos.</string>
+
+    <!-- Mensagens de erro do próprio FastSync (o resto é texto do rclone ou do sistema, mostrado como veio) -->
+    <string name="err_background">Uma sincronização em segundo plano está em andamento. Tente de novo quando terminar.</string>
+    <string name="err_outside">A pasta deve estar no armazenamento do próprio celular.</string>
+    <string name="err_in_use">Outro par de pastas já usa esta pasta.</string>
+    <string name="err_not_empty">A pasta não está vazia.</string>
+    <string name="err_no_cloud_folder">Escolha uma pasta do Dropbox, não o Dropbox inteiro.</string>
+    <string name="err_name_taken">Já existe um arquivo ou pasta com esse nome.</string>
+    <string name="err_paused">Este par de pastas está pausado.</string>
+    <string name="err_no_pair">Esse par de pastas não existe.</string>
+    <string name="err_not_saved">Não foi possível salvar a alteração.</string>
+    <string name="err_both_fields">Informe o client ID e o client secret, ou nenhum dos dois.</string>
+</resources>

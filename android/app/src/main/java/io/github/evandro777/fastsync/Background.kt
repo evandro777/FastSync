@@ -7,19 +7,28 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Environment
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
 import androidx.work.*
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import uniffi.fastsync_android.*
 
 /** The user's choices for background sync. Off until they turn it on. */
-data class Schedule(val minutes: Int = 0, val wifiOnly: Boolean = true, val charging: Boolean = false) {
+data class Schedule(
+    val minutes: Int = 0,
+    val wifiOnly: Boolean = true,
+    val charging: Boolean = false,
+    val batteryNotLow: Boolean = true,
+) {
     /** Saves and applies. WorkManager keeps the schedule across restarts and reboots. */
     fun apply(context: Context) {
         prefs(context).edit()
             .putInt("minutes", minutes)
             .putBoolean("wifiOnly", wifiOnly)
             .putBoolean("charging", charging)
+            .putBoolean("batteryNotLow", batteryNotLow)
+            .putInt("applied", APPLIED)
             .apply()
         val work = WorkManager.getInstance(context)
         if (minutes == 0) {
@@ -29,6 +38,7 @@ data class Schedule(val minutes: Int = 0, val wifiOnly: Boolean = true, val char
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .setRequiresCharging(charging)
+            .setRequiresBatteryNotLow(batteryNotLow)
             .build()
         val request = PeriodicWorkRequestBuilder<SyncWorker>(minutes.toLong(), TimeUnit.MINUTES)
             .setConstraints(constraints)
@@ -39,15 +49,29 @@ data class Schedule(val minutes: Int = 0, val wifiOnly: Boolean = true, val char
     companion object {
         private const val WORK = "sync"
 
+        /** Bumped when the job's constraints change (2: "not on low battery"): a saved schedule is applied once more. */
+        private const val APPLIED = 2
+
         private fun prefs(context: Context) = context.getSharedPreferences("schedule", Context.MODE_PRIVATE)
 
+        /** At start: a schedule saved by an older version gets the new constraints without the user touching a setting. */
+        fun reapply(context: Context) {
+            val saved = load(context)
+            if (saved.minutes != 0 && prefs(context).getInt("applied", 0) < APPLIED) saved.apply(context)
+        }
+
         fun load(context: Context) = prefs(context).let {
-            Schedule(it.getInt("minutes", 0), it.getBoolean("wifiOnly", true), it.getBoolean("charging", false))
+            Schedule(
+                it.getInt("minutes", 0),
+                it.getBoolean("wifiOnly", true),
+                it.getBoolean("charging", false),
+                it.getBoolean("batteryNotLow", true),
+            )
         }
     }
 }
 
-/** One notification per folder pair (`tag` = its id), so a newer one replaces it. */
+/** One notification per folder pair and kind (`tag`), so a newer one replaces the older. */
 object Alerts {
     private const val ID = 2
     const val ACCESS = "access"
@@ -58,9 +82,9 @@ object Alerts {
         val channel = if (quiet) "synced" else "alerts"
         manager.createNotificationChannel(
             if (quiet) {
-                NotificationChannel(channel, "Synced files", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(channel, context.getString(R.string.ch_synced), NotificationManager.IMPORTANCE_LOW)
             } else {
-                NotificationChannel(channel, "Sync problems", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel(channel, context.getString(R.string.ch_alerts), NotificationManager.IMPORTANCE_DEFAULT)
             },
         )
         val open = PendingIntent.getActivity(
@@ -81,6 +105,13 @@ object Alerts {
 
     fun clear(context: Context, tag: String) =
         context.getSystemService(NotificationManager::class.java).cancel(tag, ID)
+
+    /** Everything about one pair: its problems, its conflicts and its "synced" note. */
+    fun clearPair(context: Context, id: String) {
+        clear(context, id)
+        clear(context, "$id-conflicts")
+        clear(context, "$id-synced")
+    }
 }
 
 /** The periodic sync. Android ends it after about 10 minutes: what is left goes in the next run. */
@@ -91,7 +122,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
         try {
             // Without it files are hidden and would read as deleted.
             if (!Environment.isExternalStorageManager()) {
-                Alerts.show(context, Alerts.ACCESS, "Sync is off", "FastSync no longer has access to all files.")
+                Alerts.show(context, Alerts.ACCESS, context.getString(R.string.n_access_title), context.getString(R.string.n_access_text))
                 return Result.success()
             }
             Alerts.clear(context, Alerts.ACCESS)
@@ -103,27 +134,56 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
                     is SyncResult.Done -> {
                         Alerts.clear(context, run.id)
                         if (run.changes > 0UL) {
-                            val what = if (run.changes == 1UL) "1 file changed" else "${run.changes} files changed"
+                            val n = run.changes.toInt()
                             // Its own tag: a later problem and this must not replace each other.
-                            Alerts.show(context, "${run.id}-synced", "$folder synced", what, quiet = true)
+                            Alerts.show(
+                                context, "${run.id}-synced", context.getString(R.string.n_synced_title, folder),
+                                context.resources.getQuantityString(R.plurals.changes, n, n), quiet = true,
+                            )
                         }
                     }
-                    is SyncResult.Stopped ->
-                        Alerts.show(context, run.id, "$folder: deletion stopped", "Open FastSync to delete or restore.")
-                    is SyncResult.Failed -> Alerts.show(context, run.id, "$folder: sync failed", result.message)
+                    is SyncResult.Stopped -> Alerts.show(
+                        context, run.id, context.getString(R.string.n_stopped_title, folder), context.getString(R.string.n_stopped_text),
+                    )
+                    is SyncResult.Failed -> Alerts.show(context, run.id, context.getString(R.string.n_failed_title, folder), result.message)
                     is SyncResult.Cancelled -> {}
+                }
+                if (run.conflicts > 0UL) {
+                    val n = run.conflicts.toInt()
+                    Alerts.show(
+                        context, "${run.id}-conflicts", context.resources.getQuantityString(R.plurals.n_conflict_title, n, folder, n),
+                        context.getString(R.string.n_conflict_text),
+                    )
                 }
             }
         } catch (e: Exception) {
-            Alerts.show(context, "worker", "Sync failed", e.message ?: e.toString())
+            Alerts.show(context, "worker", context.getString(R.string.n_worker_failed), e.text(context))
             return Result.success()
         }
         Alerts.clear(context, "worker")
         return Result.success()
     }
 
-    // `cancelSync` talks to rclone: not on whatever thread calls this.
+    // `cancelBackgroundSync` talks to rclone: not on whatever thread calls this. It stops only a background run:
+    // Android also stops a worker that never got to run, and that must not cancel the user's Sync now.
     override fun onStopped() {
-        thread { runCatching { cancelSync() } }
+        thread { runCatching { cancelBackgroundSync() } }
+    }
+}
+
+/** The "Sync now" tile of Quick Settings: one run of every pair that is not paused, whatever the schedule says. */
+class SyncTile : TileService() {
+    override fun onStartListening() {
+        qsTile?.apply {
+            state = Tile.STATE_INACTIVE
+            updateTile()
+        }
+    }
+
+    override fun onClick() {
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(this).enqueueUniqueWork("sync-now", ExistingWorkPolicy.KEEP, request)
     }
 }

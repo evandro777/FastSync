@@ -11,7 +11,7 @@ A Kotlin/Compose app that syncs Dropbox folders with folders on the phone's shar
 
 ```txt
 rust/            own Cargo workspace and lock (the desktop's CI, vendoring and audit never see it): crate fastsync-android, the UniFFI bridge (cdylib) over crates/core
-app/             Gradle + Compose: MainActivity.kt (screens), Background.kt (schedule, SyncWorker, notifications), App.kt (environment, BusyService)
+app/             Gradle + Compose: State.kt (shared state, error texts, sign-in), Main.kt (main page, cards, Sync now), Screens.kt (add, log, edit, folders, trash, settings), Background.kt (schedule, SyncWorker, notifications, the Quick Settings tile), App.kt (environment, BusyService); res/values and res/values-pt-rBR hold every string
 rclone/build.sh  rclone v1.76.0 for Android (Go + NDK clang), installed as librclone.so: `rcd` runs from the app's native library folder, exactly as on the desktop
 build.sh         debug (default) or release APK; new-keystore.sh makes the signing key (RELEASING.md)
 ```
@@ -50,11 +50,36 @@ It has never been run in anger: the first PR is its real test.
   the app was not running. `init` is serialised: the screen and the worker may both be first.
 - `check_local` refuses a phone folder that is not empty or not inside shared storage; a removed pair's folder keeps its
   files, so it cannot be added again until emptied.
+- **Who may cancel what:** `BACKGROUND` says whether the run holding `BUSY` is `sync_all`'s. The worker's `onStopped` calls
+  `cancel_background_sync`, never `cancel_sync`: Android stops a worker that never ran too, and that must not cancel the
+  user's Sync now. The tile and the schedule share `SyncWorker`.
+- **What `run_once` does not do, the bridge does:** `run` purges the trash (`settings.trash_days`; the desktop app does it
+  itself), and `init`/`set_settings` set `engine::TRANSFERS` (the desktop app sets it at start). Settings live in
+  `settings.toml` of the app's data folder; the schedule is in `SharedPreferences`.
+- **Pair options** (`update_pair`, under `BUSY`, checked by reading the file back): `download_only`, `paused` (skipped by
+  `sync` and `sync_all`) and `excluded` (`toggle_excluded`/`excluded` of the engine; paths are relative to the pair's
+  alias, so list with `list_dirs("<id>:", …)`). Unticking trashes the synced phone copy at the next sync, never the cloud
+  copy; turning on download only trashes what exists only on the phone and replaces edits. Both are tested through a real
+  rclone in `crates/core/tests/run_once_options.rs`, and the UI asks first. A download-only pair has no Restore on a stop:
+  `resolve_held` would record nothing and the card never clears.
+- **Trash** (`trash`, `trash_restore`, `trash_empty`): `trash/<seconds>/<path>`; only numbered batches are listed.
+  Restore never overwrites (`NameTaken`) and refuses a path with anything but plain components or a link on the way.
+  Restoring a file Dropbox deleted uploads it again; one from an unticked folder stays phone-only.
+- **Sign in again** (`relogin`) uses `Rclone::reauth`: the new login is made and checked under a temporary name and
+  replaces the old only if it works and `LOGIN_CANCELLED` is false. A different Dropbox account is not detected; the guard
+  and the trash are what protect the files then. The Dropbox space gauge is asked once for the login (`about("login:")`)
+  and hidden when it fails.
+- **Strings:** every UI string is in both `strings.xml` files with the same names. The build does not notice a missing
+  translation (tried: a release built without one, the phone would show English there); the `check` job of `android.yml`
+  compares the two lists of names. FastSync's own
+  errors are `Failure` variants Kotlin translates (`Throwable.text`); `Failure::Message` is raw rclone/OS text, shown as is.
 - Release builds are not minified: the UniFFI bindings and JNA load the library by reflection.
 - Dropbox login: `Rclone::login` with rclone's callback on `127.0.0.1:53682`, opened in the phone's browser. The embedded
   client ID is used only when CI passes `FASTSYNC_DROPBOX_CLIENT_ID`; a local build uses rclone's shared one.
 
 ## Not done
 
-Signing in again after a revoked login, translations (the plan has pt_BR), Drive/OneDrive/MEGA, SD cards, instant sync,
-Browse cloud, share links, a test for the Kotlin, a real run of the APK scan in `virustotal.yml`, a run of `android.yml` and a signed APK on a real phone over a previous one.
+Drive/OneDrive/MEGA, SD cards, instant sync, a quick check for changes instead of a full listing on every run (the
+desktop's delta feeds), Browse cloud, share links, editing a pair's phone or cloud folder (remove and add again), a test
+for the Kotlin, untested on a phone: the space gauge through the alias login, sign-in with an own client ID, the tile,
+a real run of the APK scan in `virustotal.yml`, a run of `android.yml` and a signed APK on a real phone over a previous one.

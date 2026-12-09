@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Portuguese file (values-pt-rBR) has the same names: add every string to both. -->
+<resources>
+    <!-- What is running -->
+    <string name="busy_starting">Starting</string>
+    <string name="busy_syncing">Syncing</string>
+    <string name="busy_adding">Adding</string>
+    <string name="busy_removing">Removing</string>
+    <string name="busy_saving">Saving</string>
+    <string name="busy_signing_in">Waiting for the sign-in in your browser</string>
+    <string name="busy_title">FastSync is working</string>
+
+    <!-- Main page -->
+    <string name="settings">Settings</string>
+    <string name="need_files_access">FastSync needs access to all files to sync folders.</string>
+    <string name="allow_access">Allow access</string>
+    <string name="sign_in">Sign in to Dropbox</string>
+    <string name="cancel_sign_in">Cancel sign-in</string>
+    <string name="own_client">Use my own client ID</string>
+    <string name="client_id">Client ID</string>
+    <string name="client_secret">Client secret</string>
+    <string name="own_client_help">Your own Dropbox app avoids the rate limit that all users of rclone\'s login share. See docs/OWN-CLIENT-ID.md in the project.</string>
+    <string name="signed_in">Signed in.</string>
+    <string name="no_folders">No folders yet.</string>
+    <string name="add_pair">Add folder pair</string>
+    <string name="access_off">Access to all files is off.</string>
+
+    <!-- Folder pair card -->
+    <string name="dropbox_folder">Dropbox: %1$s</string>
+    <string name="never_synced">Never synced</string>
+    <string name="last_sync">Last sync: %1$s</string>
+    <string name="last_sync_errors">Last sync: %1$s, files failed: %2$d</string>
+    <string name="paused">Paused</string>
+    <string name="download_only">Download only</string>
+    <string name="stopped">Stopped: this would delete %1$d of %2$d files.</string>
+    <string name="stopped_download_only">Dropbox no longer has them. Delete them here too (they go to the trash), or leave this pair stopped.</string>
+    <string name="restore">Restore</string>
+    <string name="delete_them">Delete them</string>
+    <string name="sync_now">Sync now</string>
+    <string name="resume">Resume</string>
+    <string name="log">Log</string>
+    <string name="edit">Edit</string>
+    <string name="cancel">Cancel</string>
+    <string name="cancelling">Cancelling…</string>
+    <string name="back">Back</string>
+
+    <!-- Progress and results -->
+    <string name="p_cloud">Listing Dropbox</string>
+    <string name="p_local">Reading the phone folder</string>
+    <string name="p_compare">Comparing</string>
+    <string name="progress_wait">%1$s…</string>
+    <string name="progress_count">%1$s: %2$d of %3$d</string>
+    <string name="result_done">Up to date.</string>
+    <string name="result_cancelled">Cancelled.</string>
+    <plurals name="changes">
+        <item quantity="one">%d file changed</item>
+        <item quantity="other">%d files changed</item>
+    </plurals>
+    <plurals name="conflicts">
+        <item quantity="one">%d conflict: both copies were kept</item>
+        <item quantity="other">%d conflicts: both copies were kept</item>
+    </plurals>
+
+    <!-- Space in Dropbox -->
+    <string name="space_used">Dropbox: %1$s of %2$s used (%3$d%%)</string>
+    <string name="space_used_only">Dropbox: %1$s used</string>
+    <string name="space_almost_full">Almost full</string>
+    <string name="space_full">Full</string>
+
+    <!-- Add page -->
+    <string name="phone_none">No phone folder chosen (it must be empty).</string>
+    <string name="phone_chosen">Phone: %1$s</string>
+    <string name="choose_phone">Choose phone folder</string>
+    <string name="phone_outside">Choose a folder in the phone\'s own storage.</string>
+    <string name="cloud_open">Open the Dropbox folder to sync:</string>
+    <string name="sync_this">Sync this folder</string>
+    <string name="no_subfolders">No folders in here.</string>
+    <string name="add_download_only">Only download from Dropbox (the phone folder mirrors it)</string>
+
+    <!-- Log page -->
+    <string name="log_title">Log: %1$s</string>
+    <string name="log_empty">Nothing yet.</string>
+    <string name="k_up">Uploaded</string>
+    <string name="k_down">Downloaded</string>
+    <string name="k_trash">Moved to trash</string>
+    <string name="k_delcloud">Deleted in Dropbox</string>
+    <string name="k_conflict">Conflict: both copies kept</string>
+    <string name="k_error">Error</string>
+    <string name="k_stopped">Stopped</string>
+    <string name="k_move">Moved</string>
+    <string name="k_movedir">Folder moved</string>
+    <string name="stop_folder">Every file in %1$s</string>
+    <string name="stop_share">Over half of the files</string>
+
+    <!-- Edit page -->
+    <string name="edit_title">Edit: %1$s</string>
+    <string name="edit_download_only_help">The phone folder mirrors Dropbox, which is never changed. What exists only on the phone, and edits made there, are replaced by the Dropbox copy at the next sync.</string>
+    <string name="edit_paused_help">A paused pair is skipped by every sync.</string>
+    <string name="choose_folders">Choose folders to sync</string>
+    <string name="open_trash">Trash</string>
+    <string name="edit_note">To use another phone folder or Dropbox folder, remove this pair and add it again. The files stay.</string>
+    <string name="download_only_title">Turn on download only?</string>
+    <string name="download_only_text">At the next sync, files that exist only on this phone move to the trash, and edits made here are replaced by the Dropbox copy.</string>
+    <string name="turn_on">Turn on</string>
+    <string name="remove">Remove</string>
+    <string name="remove_title">Remove this folder pair?</string>
+    <string name="remove_text">The files stay on the phone and in Dropbox. They are only no longer synced.</string>
+
+    <!-- Folders page -->
+    <string name="folders_title">Folders to sync</string>
+    <string name="folders_help">Untick the folders you do not want on the phone. New folders sync by default.</string>
+    <string name="untick_title">Stop syncing this folder?</string>
+    <string name="untick_text">What was synced from %1$s moves to the phone folder\'s trash at the next sync. It stays in Dropbox.</string>
+    <string name="untick_confirm">Stop syncing</string>
+
+    <!-- Trash page -->
+    <string name="trash_title">Trash: %1$s</string>
+    <plurals name="trash_summary">
+        <item quantity="one">%1$d file, %2$s</item>
+        <item quantity="other">%1$d files, %2$s</item>
+    </plurals>
+    <string name="trash_help">Files a sync removed from the phone folder or replaced. They are deleted for good after the number of days set in Settings. A restored file that Dropbox no longer has is uploaded again at the next sync.</string>
+    <string name="trash_nothing">The trash is empty.</string>
+    <string name="trash_shown">Showing the newest %1$d.</string>
+    <string name="trash_empty">Empty trash</string>
+    <string name="trash_empty_title">Empty the trash?</string>
+    <string name="trash_empty_text">These files are deleted for good.</string>
+    <string name="trash_empty_confirm">Empty</string>
+    <string name="restored">Restored.</string>
+
+    <!-- Settings page -->
+    <string name="bg_title">Background sync</string>
+    <string name="bg_off">Off</string>
+    <string name="bg_15">15 min</string>
+    <string name="bg_60">1 hour</string>
+    <string name="bg_360">6 hours</string>
+    <string name="bg_wifi">Wi-Fi only</string>
+    <string name="bg_charging">Only while charging</string>
+    <string name="bg_battery">Not when the battery is low</string>
+    <string name="transfers_title">Files moved at once: %1$d</string>
+    <string name="trash_days_title">Keep trashed files</string>
+    <string name="days_7">7 days</string>
+    <string name="days_30">30 days</string>
+    <string name="days_90">90 days</string>
+    <string name="days_365">1 year</string>
+    <string name="days_forever">Forever</string>
+    <string name="account_title">Dropbox account</string>
+    <string name="relogin_help">Sign in again if Dropbox no longer accepts the login, or to use your own client ID. Use the same Dropbox account: a different one would make the pairs look as if their files were deleted.</string>
+    <string name="relogin">Sign in again</string>
+
+    <!-- Notifications and the tile -->
+    <string name="ch_alerts">Sync problems</string>
+    <string name="ch_synced">Synced files</string>
+    <string name="n_access_title">Sync is off</string>
+    <string name="n_access_text">FastSync no longer has access to all files.</string>
+    <string name="n_synced_title">%1$s synced</string>
+    <string name="n_stopped_title">%1$s: deletion stopped</string>
+    <string name="n_stopped_text">Open FastSync to delete or restore.</string>
+    <string name="n_failed_title">%1$s: sync failed</string>
+    <string name="n_worker_failed">Sync failed</string>
+    <plurals name="n_conflict_title">
+        <item quantity="one">%1$s: %2$d conflict</item>
+        <item quantity="other">%1$s: %2$d conflicts</item>
+    </plurals>
+    <string name="n_conflict_text">Both copies were kept; the older one was renamed. The log shows which files.</string>
+    <string name="tile_label">Sync now</string>
+
+    <!-- FastSync\'s own error messages (anything else is rclone\'s or the system\'s text, shown as it is) -->
+    <string name="err_background">A background sync is running. Try again when it ends.</string>
+    <string name="err_outside">The folder must be inside the phone\'s own storage.</string>
+    <string name="err_in_use">Another folder pair already uses this folder.</string>
+    <string name="err_not_empty">The folder is not empty.</string>
+    <string name="err_no_cloud_folder">Choose a Dropbox folder, not the whole Dropbox.</string>
+    <string name="err_name_taken">A file or folder with that name is already there.</string>
+    <string name="err_paused">This folder pair is paused.</string>
+    <string name="err_no_pair">No such folder pair.</string>
+    <string name="err_not_saved">The change could not be saved.</string>
+    <string name="err_both_fields">Enter both the client ID and the client secret, or neither.</string>
+</resources>

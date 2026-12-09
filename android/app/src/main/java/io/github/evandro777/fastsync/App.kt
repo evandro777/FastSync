@@ -29,9 +29,11 @@ class BusyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel(CHANNEL, "Syncing", NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(
+                NotificationChannel(CHANNEL, getString(R.string.busy_syncing), NotificationManager.IMPORTANCE_LOW),
+            )
         val notification = Notification.Builder(this, CHANNEL)
-            .setContentTitle("FastSync is working")
+            .setContentTitle(getString(R.string.busy_title))
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)

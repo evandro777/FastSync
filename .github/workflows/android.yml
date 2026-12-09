@@ -38,6 +38,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
+      # The build itself accepts a string that is missing in Portuguese: it would show in English.
+      - name: Strings in both languages
+        working-directory: android/app/src/main/res
+        run: |
+          names() { grep -o 'name="[a-z0-9_]*"' "$1" | sort; }
+          diff <(names values/strings.xml) <(names values-pt-rBR/strings.xml) ||
+            { echo "values/strings.xml and values-pt-rBR/strings.xml have different names"; exit 1; }
+
       # Its own Cargo.lock: the desktop's audit does not see it.
       - uses: taiki-e/install-action@v2
         with:

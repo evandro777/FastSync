@@ -1,6 +1,7 @@
 //! What Kotlin calls. Every function blocks: call it off the main thread.
 use std::{
-    path::{Path, PathBuf},
+    fs,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -14,7 +15,7 @@ use fastsync_core::{
     engine::{self, Phase},
     rclone::Rclone,
     runner::{self, Decision, Status},
-    settings,
+    settings::{self, Settings},
 };
 
 uniffi::setup_scaffolding!();
@@ -23,17 +24,42 @@ uniffi::setup_scaffolding!();
 const LOGIN: &str = "login";
 /// Where folder pairs may live: the phone's own shared storage.
 const SHARED: &str = "/storage/emulated/0";
+/// The trash screen lists this many files at most (the newest).
+const TRASH_SHOWN: usize = 500;
 
+/// What went wrong. `Message` is raw text from rclone, the OS or the provider and is shown as it is; the other kinds
+/// are FastSync's own words, so Kotlin can translate them (the text here is the English fallback).
 #[derive(Debug, uniffi::Error)]
 #[uniffi(flat_error)]
 pub enum Failure {
     Message(String),
+    BackgroundRunning,
+    OutsideStorage,
+    FolderInUse,
+    FolderNotEmpty,
+    NoCloudFolder,
+    NameTaken,
+    Paused,
+    NoSuchPair,
+    NotSaved,
+    NeedsBothClientFields,
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self::Message(m) = self;
-        f.write_str(m)
+        f.write_str(match self {
+            Self::Message(m) => m,
+            Self::BackgroundRunning => "a background sync is running, try again when it ends",
+            Self::OutsideStorage => "the folder must be inside the phone's own storage",
+            Self::FolderInUse => "another folder pair already uses this folder",
+            Self::FolderNotEmpty => "the folder is not empty",
+            Self::NoCloudFolder => "choose a cloud folder, not the whole cloud",
+            Self::NameTaken => "a file or folder with that name is already there",
+            Self::Paused => "this folder pair is paused",
+            Self::NoSuchPair => "no such folder pair",
+            Self::NotSaved => "the change could not be saved",
+            Self::NeedsBothClientFields => "enter both the client ID and the client secret, or neither",
+        })
     }
 }
 
@@ -48,6 +74,8 @@ pub struct Pair {
     pub id: String,
     pub local: String,
     pub cloud: String,
+    pub download_only: bool,
+    pub paused: bool,
     /// A stop of the delete guard still waiting for an answer.
     pub held: Option<Stop>,
     /// The last finished run: epoch seconds and how many files failed.
@@ -93,12 +121,76 @@ pub enum SyncResult {
     Failed { message: String },
 }
 
+#[derive(uniffi::Record)]
+pub struct PairRun {
+    pub id: String,
+    pub local: String,
+    pub result: SyncResult,
+    /// Files this run uploaded, downloaded, moved or deleted (conflicts included).
+    pub changes: u64,
+    /// Files that changed on both sides: both copies were kept.
+    pub conflicts: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct AppSettings {
+    pub transfers: u32,
+    pub trash_days: u32,
+}
+
+/// A cloud folder inside a pair, for the folder picker of selective sync.
+#[derive(uniffi::Record)]
+pub struct DirRow {
+    pub path: String,
+    pub checked: bool,
+    /// False inside an unticked folder: it cannot be ticked on its own (as on the desktop).
+    pub enabled: bool,
+}
+
+fn dir_row(path: String, unticked: &[String]) -> DirRow {
+    let under = path
+        .rsplit_once('/')
+        .is_some_and(|(parent, _)| engine::excluded(parent, unticked));
+    DirRow {
+        checked: !engine::excluded(&path, unticked),
+        enabled: !under,
+        path,
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct TrashItem {
+    /// When it was trashed (epoch seconds), and the path it had inside the pair's folder.
+    pub batch: i64,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct TrashView {
+    pub files: u64,
+    pub bytes: u64,
+    /// The newest `TRASH_SHOWN`.
+    pub items: Vec<TrashItem>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Space {
+    pub used: u64,
+    /// `None` when the plan has no limit.
+    pub total: Option<u64>,
+}
+
 static RCLONE: OnceLock<Arc<Rclone>> = OnceLock::new();
 static CANCEL: LazyLock<Arc<AtomicBool>> = LazyLock::new(Default::default);
 static PROGRESS: LazyLock<Arc<Mutex<engine::Progress>>> = LazyLock::new(Default::default);
+/// The sign-in under way was cancelled: `relogin` must not replace the working login then.
+static LOGIN_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 /// One change of the pairs or their files at a time. `progress` and `cancel_sync` stay outside it.
 static BUSY: Mutex<()> = Mutex::new(());
+/// The run holding `BUSY` is the background one (`sync_all`): see `cancel_background_sync`.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
 
 /// `None` instead of waiting: a screen action queued behind a background run would spin for minutes, and its Cancel
 /// would stop the other run.
@@ -111,7 +203,7 @@ fn try_busy() -> Option<MutexGuard<'static, ()>> {
 }
 
 fn busy() -> Result<MutexGuard<'static, ()>, Failure> {
-    try_busy().ok_or_else(|| Failure::Message("a background sync is running, try again when it ends".into()))
+    try_busy().ok_or(Failure::BackgroundRunning)
 }
 
 fn rclone() -> Result<&'static Arc<Rclone>, Failure> {
@@ -130,6 +222,8 @@ pub fn init(files_dir: String) -> Result<(), Failure> {
         let rc = Rclone::start(&config)?;
         let _ = RCLONE.set(Arc::new(rc));
     }
+    // The desktop's app sets this at start-up; the engine reads it for every run.
+    engine::TRANSFERS.store(Settings::load().transfers, Ordering::Relaxed);
     Ok(())
 }
 
@@ -139,12 +233,50 @@ pub fn logged_in() -> Result<bool, Failure> {
     Ok(rclone()?.config_get(LOGIN)?["token"].as_str().is_some())
 }
 
+/// The client ID and secret of the user's own Dropbox app (`docs/OWN-CLIENT-ID.md`), or neither.
+fn client(id: &Option<String>, secret: &Option<String>) -> Result<Option<(String, String)>, Failure> {
+    let (id, secret) = (
+        id.as_deref().unwrap_or("").trim(),
+        secret.as_deref().unwrap_or("").trim(),
+    );
+    match (id.is_empty(), secret.is_empty()) {
+        (true, true) => Ok(None),
+        (false, false) => Ok(Some((id.to_string(), secret.to_string()))),
+        _ => Err(Failure::NeedsBothClientFields),
+    }
+}
+
 /// Returns when the user has finished in the browser; `login_url` gives the page to open meanwhile.
 #[uniffi::export]
-pub fn login() -> Result<(), Failure> {
+pub fn login(client_id: Option<String>, client_secret: Option<String>) -> Result<(), Failure> {
     let rc = rclone()?;
-    rc.login(LOGIN, "dropbox", None, None)
-        .inspect_err(|_| rc.config_delete(LOGIN))?;
+    let own = client(&client_id, &client_secret)?;
+    LOGIN_CANCELLED.store(false, Ordering::Relaxed);
+    rc.login(
+        LOGIN,
+        "dropbox",
+        None,
+        own.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
+    )
+    .inspect_err(|_| rc.config_delete(LOGIN))?;
+    Ok(())
+}
+
+/// A new login for the same Dropbox account (the old one was revoked, or the user wants their own client ID). It is
+/// made and checked under a temporary name and replaces the working one only if it works and was not cancelled: a
+/// failure leaves the old login. The folder pairs are not touched.
+#[uniffi::export]
+pub fn relogin(client_id: Option<String>, client_secret: Option<String>) -> Result<(), Failure> {
+    let rc = rclone()?;
+    let own = client(&client_id, &client_secret)?;
+    LOGIN_CANCELLED.store(false, Ordering::Relaxed);
+    rc.reauth(
+        LOGIN,
+        "dropbox",
+        None,
+        own.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
+        &|| !LOGIN_CANCELLED.load(Ordering::Relaxed),
+    )?;
     Ok(())
 }
 
@@ -157,8 +289,16 @@ pub fn login_url() -> Result<Option<String>, Failure> {
 
 #[uniffi::export]
 pub fn cancel_login() -> Result<(), Failure> {
+    LOGIN_CANCELLED.store(true, Ordering::Relaxed);
     rclone()?.cancel_login();
     Ok(())
+}
+
+/// The space used in the Dropbox account (every pair shares it).
+#[uniffi::export]
+pub fn space() -> Result<Space, Failure> {
+    let (used, total) = rclone()?.about(&format!("{LOGIN}:"))?;
+    Ok(Space { used, total })
 }
 
 /// The cloud folders directly in `path` (`""` = the root).
@@ -202,6 +342,8 @@ pub fn pairs() -> Result<Vec<Pair>, Failure> {
                 id: a.id,
                 local: a.local,
                 cloud,
+                download_only: a.download_only,
+                paused: a.paused,
                 held,
                 last_run,
             }
@@ -239,13 +381,13 @@ pub fn remove_pair(id: String) -> Result<(), Failure> {
     accounts::save(&all);
     // `save` only prints a failure.
     if pair(&id).is_ok() {
-        return Err("the folder pair could not be removed".to_string().into());
+        return Err(Failure::NotSaved);
     }
     // The alias only, never `LOGIN`.
     rc.config_delete(&id);
     // The DB too: a new pair given this id must not read these rows as deleted files.
     let dir = accounts::account_dir(&id).ok_or_else(|| "no data folder".to_string())?;
-    match std::fs::remove_dir_all(dir) {
+    match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string().into()),
         _ => Ok(()),
     }
@@ -253,13 +395,13 @@ pub fn remove_pair(id: String) -> Result<(), Failure> {
 
 /// Syncs the cloud folder `cloud_dir` with the phone folder `local`, which must be new or empty.
 #[uniffi::export]
-pub fn add_pair(cloud_dir: String, local: String) -> Result<(), Failure> {
+pub fn add_pair(cloud_dir: String, local: String, download_only: bool) -> Result<(), Failure> {
     let _busy = busy()?;
     let rc = rclone()?;
     let mut all = accounts::load();
     check_local(&local, &all)?;
     if cloud_dir.trim_matches('/').is_empty() {
-        return Err("choose a cloud folder, not the whole cloud".to_string().into());
+        return Err(Failure::NoCloudFolder);
     }
     let id = accounts::new_id(&all);
     rc.create_alias(&id, &format!("{LOGIN}:{}", cloud_dir.trim_matches('/')))?;
@@ -267,24 +409,73 @@ pub fn add_pair(cloud_dir: String, local: String) -> Result<(), Failure> {
         id: id.clone(),
         kind: "dropbox".into(),
         local,
+        download_only,
         ..Account::default()
     });
     accounts::save(&all);
     // `save` only prints a failure.
     if !accounts::load().iter().any(|a| a.id == id) {
         rc.config_delete(&id);
-        return Err("the folder pair could not be saved".to_string().into());
+        return Err(Failure::NotSaved);
     }
     Ok(())
 }
 
-fn check_local(local: &str, pairs: &[Account]) -> Result<(), String> {
+/// Changes one pair's settings and checks that the change was written. Not while a sync runs.
+fn update_pair(id: &str, change: impl FnOnce(&mut Account)) -> Result<(), Failure> {
+    let _busy = busy()?;
+    let mut all = accounts::load();
+    let a = all.iter_mut().find(|a| a.id == id).ok_or(Failure::NoSuchPair)?;
+    change(a);
+    let want = a.clone();
+    accounts::save(&all);
+    // `save` only prints a failure.
+    if accounts::load().iter().find(|a| a.id == id) == Some(&want) {
+        Ok(())
+    } else {
+        Err(Failure::NotSaved)
+    }
+}
+
+/// A mirror of the cloud: what is only on the phone moves to the trash and edits are replaced at the next sync.
+#[uniffi::export]
+pub fn set_download_only(id: String, on: bool) -> Result<(), Failure> {
+    update_pair(&id, |a| a.download_only = on)
+}
+
+/// A paused pair is skipped by every sync, the background one and Sync now.
+#[uniffi::export]
+pub fn set_paused(id: String, on: bool) -> Result<(), Failure> {
+    update_pair(&id, |a| a.paused = on)
+}
+
+/// The cloud folders directly in `path` of a pair (`""` = the pair's cloud folder), each with whether it syncs.
+#[uniffi::export]
+pub fn pair_dirs(id: String, path: String) -> Result<Vec<DirRow>, Failure> {
+    let a = pair(&id)?;
+    Ok(rclone()?
+        .list_dirs(&format!("{id}:"), &path, &[])?
+        .into_iter()
+        .map(|p| dir_row(p, &a.excluded))
+        .collect())
+}
+
+/// Ticks or unticks a cloud folder of a pair. Unticking moves what was synced from it into the trash at the next
+/// sync (the cloud copy stays); ticking downloads it again.
+#[uniffi::export]
+pub fn set_folder_checked(id: String, path: String, checked: bool) -> Result<(), Failure> {
+    update_pair(&id, |a| {
+        a.excluded = engine::toggle_excluded(&a.excluded, &path, checked)
+    })
+}
+
+fn check_local(local: &str, pairs: &[Account]) -> Result<(), Failure> {
     let path = Path::new(local);
     let inside = path.strip_prefix(SHARED).is_ok_and(|rest| {
-        rest.components().next().is_some() && rest.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        rest.components().next().is_some() && rest.components().all(|c| matches!(c, Component::Normal(_)))
     });
     if !inside {
-        return Err(format!("the folder must be inside {SHARED}"));
+        return Err(Failure::OutsideStorage);
     }
     // Lower case: shared storage takes two spellings for one folder.
     let lower = |p: &str| PathBuf::from(p.to_lowercase());
@@ -292,15 +483,15 @@ fn check_local(local: &str, pairs: &[Account]) -> Result<(), String> {
         .iter()
         .any(|a| accounts::overlaps(&lower(&a.local), &lower(local)))
     {
-        return Err("another folder pair already uses this folder".into());
+        return Err(Failure::FolderInUse);
     }
-    match std::fs::read_dir(path) {
+    match fs::read_dir(path) {
         Ok(mut entries) => match entries.next() {
             None => Ok(()),
-            Some(_) => Err("the folder is not empty".into()),
+            Some(_) => Err(Failure::FolderNotEmpty),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{local}: {e}")),
+        Err(e) => Err(format!("{local}: {e}").into()),
     }
 }
 
@@ -308,43 +499,44 @@ fn pair(id: &str) -> Result<Account, Failure> {
     accounts::load()
         .into_iter()
         .find(|a| a.id == id)
-        .ok_or_else(|| Failure::Message("no such folder pair".into()))
+        .ok_or(Failure::NoSuchPair)
 }
 
 /// One full sync. Kotlin checks "All files access" first: without it files are hidden and would read as deleted.
 #[uniffi::export]
-pub fn sync(id: String) -> Result<SyncResult, Failure> {
+pub fn sync(id: String) -> Result<PairRun, Failure> {
     let _busy = busy()?;
+    let a = pair(&id)?;
+    if a.paused {
+        return Err(Failure::Paused);
+    }
+    BACKGROUND.store(false, Ordering::Relaxed);
     CANCEL.store(false, Ordering::Relaxed);
-    Ok(run(&pair(&id)?, rclone()?))
+    Ok(run_counted(&a, rclone()?))
 }
 
-#[derive(uniffi::Record)]
-pub struct PairRun {
-    pub id: String,
-    pub local: String,
-    pub result: SyncResult,
-    /// Files this run uploaded, downloaded, moved or deleted.
-    pub changes: u64,
+/// Marks the run that holds `BUSY` as the background one until it ends.
+struct BackgroundRun;
+
+impl BackgroundRun {
+    fn start() -> Self {
+        BACKGROUND.store(true, Ordering::Relaxed);
+        Self
+    }
 }
 
-fn changes(log: &[db::LogEntry], since: i64) -> u64 {
-    log.iter()
-        .filter(|e| e.ts >= since)
-        .filter(|e| {
-            matches!(
-                e.kind.as_str(),
-                "up" | "down" | "trash" | "delcloud" | "conflict" | "move" | "movedir"
-            )
-        })
-        .count() as u64
+impl Drop for BackgroundRun {
+    fn drop(&mut self) {
+        BACKGROUND.store(false, Ordering::Relaxed);
+    }
 }
 
-/// The background run: every pair that is not waiting for an answer, so each `Stopped` here is a new stop. Empty when
-/// another sync or change is under way. Kotlin checks "All files access" first, as for `sync`.
+/// The background run: every pair that is not paused or waiting for an answer to a stop, so each `Stopped` here is a
+/// new stop. Empty when another sync or change is under way. Kotlin checks "All files access" first, as for `sync`.
 #[uniffi::export]
 pub fn sync_all() -> Result<Vec<PairRun>, Failure> {
     let Some(_busy) = try_busy() else { return Ok(Vec::new()) };
+    let _background = BackgroundRun::start();
     CANCEL.store(false, Ordering::Relaxed);
     let rc = rclone()?;
     let mut done = Vec::new();
@@ -352,27 +544,43 @@ pub fn sync_all() -> Result<Vec<PairRun>, Failure> {
         if CANCEL.load(Ordering::Relaxed) {
             break;
         }
-        if runner::held_status(&a).is_none() {
-            // The log's own clock (epoch seconds).
-            let since = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            let result = run(&a, rc);
-            let log = read_log(&a.id, db::LOG_ROWS as usize).unwrap_or_default();
-            done.push(PairRun {
-                changes: changes(&log, since),
-                id: a.id,
-                local: a.local,
-                result,
-            });
+        if !a.paused && runner::held_status(&a).is_none() {
+            done.push(run_counted(&a, rc));
         }
     }
     Ok(done)
 }
 
+/// How many of the log's rows, written since `since`, are of these kinds.
+fn count(log: &[db::LogEntry], since: i64, kinds: &[&str]) -> u64 {
+    log.iter()
+        .filter(|e| e.ts >= since && kinds.contains(&e.kind.as_str()))
+        .count() as u64
+}
+
+fn run_counted(acct: &Account, rc: &Arc<Rclone>) -> PairRun {
+    // The log's own clock (epoch seconds).
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let result = run(acct, rc);
+    let log = read_log(&acct.id, db::LOG_ROWS as usize).unwrap_or_default();
+    PairRun {
+        id: acct.id.clone(),
+        local: acct.local.clone(),
+        result,
+        changes: count(
+            &log,
+            since,
+            &["up", "down", "trash", "delcloud", "conflict", "move", "movedir"],
+        ),
+        conflicts: count(&log, since, &["conflict"]),
+    }
+}
+
 fn run(acct: &Account, rc: &Arc<Rclone>) -> SyncResult {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-    match runner::run_once(acct, rc, CANCEL.clone(), PROGRESS.clone()) {
+    let result = match runner::run_once(acct, rc, CANCEL.clone(), PROGRESS.clone()) {
         Status::Idle(_) => SyncResult::Done,
         Status::Paused => SyncResult::Cancelled,
         // `pairs` has the details.
@@ -384,7 +592,12 @@ fn run(acct: &Account, rc: &Arc<Rclone>) -> SyncResult {
         Status::Syncing(..) => SyncResult::Failed {
             message: "unfinished".into(),
         },
+    };
+    // The desktop's app ages the trash itself; nothing else would here, and it would only grow.
+    if !matches!(result, SyncResult::Cancelled) {
+        let _ = engine::purge_trash(Path::new(&acct.local), Settings::load().trash_days);
     }
+    result
 }
 
 /// Ends the `sync` under way: no new file is started and the transfers under way are stopped.
@@ -392,6 +605,15 @@ fn run(acct: &Account, rc: &Arc<Rclone>) -> SyncResult {
 pub fn cancel_sync() {
     CANCEL.store(true, Ordering::Relaxed);
     stop_transfers();
+}
+
+/// For the background worker, which Android stops when a condition (Wi-Fi, charging) ends: it must stop its own run
+/// and never the one the user started on the screen.
+#[uniffi::export]
+pub fn cancel_background_sync() {
+    if BACKGROUND.load(Ordering::Relaxed) {
+        cancel_sync();
+    }
 }
 
 /// The engine would let the running transfers finish, minutes for a big file. A stopped one is a failed one: a download
@@ -433,35 +655,226 @@ pub fn resolve(id: String, delete: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+#[uniffi::export]
+pub fn settings() -> AppSettings {
+    let s = Settings::load();
+    AppSettings {
+        transfers: s.transfers,
+        trash_days: s.trash_days,
+    }
+}
+
+/// Files moved at once (1 to 16) and how long the trash keeps them (days, 0 = for ever).
+#[uniffi::export]
+pub fn set_settings(transfers: u32, trash_days: u32) {
+    let mut s = Settings::load();
+    s.transfers = transfers.clamp(1, engine::MAX_TRANSFERS);
+    s.trash_days = trash_days.min(settings::MAX_TRASH_DAYS);
+    s.save();
+    engine::TRANSFERS.store(s.transfers, Ordering::Relaxed);
+}
+
+/// What is in a pair's trash: what a sync removed or replaced on the phone.
+#[uniffi::export]
+pub fn trash(id: String) -> Result<TrashView, Failure> {
+    let root = PathBuf::from(pair(&id)?.local);
+    let (files, bytes) = engine::trash_usage(&root);
+    Ok(TrashView {
+        files,
+        bytes,
+        items: trash_items(&root),
+    })
+}
+
+/// Puts a file of the trash back in its place; the next sync uploads it again if the cloud no longer has it.
+#[uniffi::export]
+pub fn trash_restore(id: String, batch: i64, path: String) -> Result<(), Failure> {
+    let _busy = busy()?;
+    restore(Path::new(&pair(&id)?.local), batch, &path)
+}
+
+#[uniffi::export]
+pub fn trash_empty(id: String) -> Result<(), Failure> {
+    let _busy = busy()?;
+    engine::empty_trash(Path::new(&pair(&id)?.local)).map_err(|e| Failure::Message(e.to_string()))
+}
+
+/// The newest files of the trash (`trash/<seconds>/<path>`; anything else in there is not ours).
+fn trash_items(root: &Path) -> Vec<TrashItem> {
+    fn walk(base: &Path, dir: &Path, batch: i64, items: &mut Vec<TrashItem>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let Ok(m) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if m.is_dir() {
+                walk(base, &e.path(), batch, items);
+            } else if let Some(path) = e.path().strip_prefix(base).ok().and_then(Path::to_str) {
+                items.push(TrashItem {
+                    batch,
+                    path: path.to_string(),
+                    size: m.len(),
+                });
+            }
+        }
+    }
+    let mut items = Vec::new();
+    let Ok(batches) = fs::read_dir(engine::trash_dir(root)) else {
+        return items;
+    };
+    for b in batches.flatten() {
+        if let Some(batch) = b.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) {
+            walk(&b.path(), &b.path(), batch, &mut items);
+        }
+    }
+    items.sort_by(|a, b| b.batch.cmp(&a.batch).then_with(|| a.path.cmp(&b.path)));
+    items.truncate(TRASH_SHOWN);
+    items
+}
+
+/// shortcut: the check that nothing is at the destination and the rename are two steps, and a rename replaces a file
+/// that appeared between them. Sync is held off by `BUSY`; only another app could race, in a few microseconds.
+fn restore(root: &Path, batch: i64, rel: &str) -> Result<(), Failure> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("not a path in the trash".to_string().into());
+    }
+    let trash_root = engine::trash_dir(root);
+    let src = trash_root.join(batch.to_string()).join(rel_path);
+    let m = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+    if m.is_dir() {
+        return Err("not a file".to_string().into());
+    }
+    // Nothing may be in the way, and no link may lead out of the folder.
+    let mut dir = root.to_path_buf();
+    for part in rel_path.parent().into_iter().flat_map(Path::components) {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(Failure::NameTaken),
+            _ => {}
+        }
+    }
+    let dest = root.join(rel_path);
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err(Failure::NameTaken);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&src, &dest).map_err(|e| e.to_string())?;
+    // The folders it leaves empty, up to (not including) the trash itself.
+    let mut up = src.parent();
+    while let Some(d) = up {
+        if d == trash_root || fs::remove_dir(d).is_err() {
+            break;
+        }
+        up = d.parent();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_background_run_does_not_wait_for_another() {
-        let _other = try_busy().unwrap();
-        assert!(sync_all().is_ok_and(|done| done.is_empty()));
-        assert!(sync("a1".into()).is_err());
-        assert!(resolve("a1".into(), false).is_err());
-    }
-
-    #[test]
-    fn only_this_runs_file_changes_are_counted() {
-        let row = |ts, kind: &str| db::LogEntry {
+    fn row(ts: i64, kind: &str) -> db::LogEntry {
+        db::LogEntry {
             ts,
             kind: kind.into(),
             path: "f".into(),
             size: None,
             msg: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_background_run_does_not_wait_for_another() {
+        let _other = try_busy().unwrap();
+        assert!(sync_all().is_ok_and(|done| done.is_empty()));
+        assert!(matches!(sync("a1".into()), Err(Failure::BackgroundRunning)));
+        assert!(matches!(resolve("a1".into(), false), Err(Failure::BackgroundRunning)));
+        assert!(matches!(set_paused("a1".into(), true), Err(Failure::BackgroundRunning)));
+    }
+
+    #[test]
+    fn only_this_runs_rows_are_counted() {
         let log = [
             row(10, "scan"),
             row(10, "down"),
-            row(11, "trash"),
+            row(11, "conflict"),
             row(11, "error"),
             row(9, "up"),
         ];
-        assert_eq!(changes(&log, 10), 2);
+        assert_eq!(count(&log, 10, &["up", "down", "conflict"]), 2);
+        assert_eq!(count(&log, 10, &["conflict"]), 1);
+    }
+
+    #[test]
+    fn a_folder_inside_an_unticked_one_cannot_be_ticked_alone() {
+        let list = vec!["Photos".to_string()];
+        let (top, inside, other) = (
+            dir_row("Photos".into(), &list),
+            dir_row("Photos/2020".into(), &list),
+            dir_row("Notes".into(), &list),
+        );
+        assert!(!top.checked && top.enabled, "it can be ticked again");
+        assert!(!inside.checked && !inside.enabled);
+        assert!(other.checked && other.enabled);
+    }
+
+    #[test]
+    fn a_client_needs_both_fields_or_none() {
+        let some = |s: &str| Some(s.to_string());
+        assert!(matches!(client(&None, &some(" ")), Ok(None)));
+        assert!(matches!(
+            client(&some("id"), &None),
+            Err(Failure::NeedsBothClientFields)
+        ));
+        assert_eq!(
+            client(&some(" id "), &some("s")).unwrap(),
+            Some(("id".into(), "s".into()))
+        );
+    }
+
+    #[test]
+    fn the_trash_lists_its_batches_and_restores_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("fastsync-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let trash = engine::trash_dir(&root);
+        fs::create_dir_all(trash.join("100/a")).unwrap();
+        fs::create_dir_all(trash.join("set-aside")).unwrap();
+        fs::create_dir_all(trash.join("abc")).unwrap();
+        fs::write(trash.join("100/a/b.txt"), "bb").unwrap();
+        fs::write(trash.join("set-aside/x"), "x").unwrap();
+        fs::write(trash.join("abc/y"), "y").unwrap();
+        fs::write(trash.join("200.txt"), "z").unwrap();
+
+        let items = trash_items(&root);
+        assert_eq!(items.len(), 1, "only numbered batches");
+        assert_eq!(
+            (items[0].batch, items[0].path.as_str(), items[0].size),
+            (100, "a/b.txt", 2)
+        );
+
+        for bad in ["", "../x", "/etc/passwd", "a/../../x"] {
+            assert!(restore(&root, 100, bad).is_err(), "{bad}");
+        }
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/b.txt"), "newer").unwrap();
+        assert!(matches!(restore(&root, 100, "a/b.txt"), Err(Failure::NameTaken)));
+        assert_eq!(fs::read_to_string(root.join("a/b.txt")).unwrap(), "newer");
+        assert!(
+            trash.join("100/a/b.txt").exists(),
+            "a refused restore keeps the trashed file"
+        );
+
+        fs::remove_file(root.join("a/b.txt")).unwrap();
+        restore(&root, 100, "a/b.txt").unwrap();
+        assert_eq!(fs::read_to_string(root.join("a/b.txt")).unwrap(), "bb");
+        assert!(!trash.join("100").exists(), "the emptied batch goes");
+        assert!(trash.exists() && trash.join("set-aside/x").exists());
+        assert!(restore(&root, 100, "a/b.txt").is_err(), "already restored");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

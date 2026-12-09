@@ -65,4 +65,6 @@ The long per-module notes that used to sit in `AGENTS.md` (moved verbatim). Read
 - A stop is saved in `meta` `held` like the runner's. While it is unanswered nothing is listed or moved. `resolve_held` stores the answer inside that hold, so a new stop starts unanswered and an answer never waits for a future stop. A Restore that is not carried out stays and is tried again.
 - A folder pair is an account whose rclone remote `<id>:` is an `alias` of `login:folder` (`Rclone::create_alias`). Remove a pair with `config_delete` on the alias only. The login's name must be one `accounts::new_id` cannot make.
 - `run_once` never reads Dropbox symlinks (the alias has no token): one arrives as an empty file, and editing that file would upload it over the cloud's link.
+- It honours the account's `excluded` (every full scan runs `drop_excluded`: the synced local copy goes to the trash and its rows are forgotten, a file edited since stays) and `download_only` (what exists only locally and local edits go to the trash), tested in `tests/run_once_options.rs`.
+- It does not age the trash and does not set `engine::TRANSFERS`: the caller does (the desktop app at start, the Android bridge in `run` and `init`).
 - Tested only with `alias` remotes over a local folder (`tests/run_once.rs`): not against Dropbox.
