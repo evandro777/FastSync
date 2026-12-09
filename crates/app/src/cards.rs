@@ -16,6 +16,15 @@ pub(crate) fn row_state(acct: &Account, st: Option<&Status>) -> (i32, String, (i
     }
 }
 
+/// The card's detail line. An expired login gets a plain instruction; rclone's raw text stays in the Activity log.
+pub(crate) fn card_detail(ui: &Main, state: i32, detail: &str) -> slint::SharedString {
+    if state == 3 && account::login_expired(detail) {
+        ui.global::<Tr>().invoke_login_expired()
+    } else {
+        detail.into()
+    }
+}
+
 /// (kind 0-6, file name, done, total, speed text) of a running sync; all empty when nothing is planned yet. Kinds 1-3
 /// are transfers; 4 listing the cloud (done/total = top-level folders), 5 reading the local folder, 6 comparing
 /// (done/total = files): those carry no file, and the "speed" is the elapsed time as `m:ss`.
@@ -126,6 +135,7 @@ pub(crate) fn refresh(ui: &Main) {
                     speed: speed.as_str().into(),
                     id: a.id.as_str().into(),
                     provider: accounts::provider_name(&a.kind).into(),
+                    user: s.users.get(&a.id).map(String::as_str).unwrap_or_default().into(),
                     // An online-only card names where its cloud opens.
                     folder: if a.online_only {
                         accounts::mount_point(&s.accounts, &a.id, &home)
@@ -142,7 +152,7 @@ pub(crate) fn refresh(ui: &Main) {
                     upload_failed: upload_failed.as_str().into(),
                     upload_tries: upload_tries as i32,
                     state,
-                    detail: detail.as_str().into(),
+                    detail: card_detail(ui, state, &detail),
                     deletes,
                     known,
                     download_only: a.download_only,

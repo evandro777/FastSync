@@ -62,7 +62,12 @@ export global Tr {
             : kind == 5 ? @tr("Problem")
             : kind == 6 ? @tr("Stopped: deletions waiting for confirmation")
             : kind == 8 ? @tr("Moved")
-            : kind == 9 ? @tr("Folder renamed") : @tr("Check");
+            : kind == 9 ? @tr("Folder renamed")
+            : kind == 10 ? @tr("Login renewed")
+            : kind == 11 ? @tr("Back to up to date") : @tr("Check");
+    }
+    public pure function login-expired() -> string {
+        return @tr("The login is no longer accepted. Open Edit and press Save to log in again.");
     }
     public pure function log-renamed-from(old: string) -> string { return @tr("Renamed from {}", old); }
     public pure function log-moved-from(old: string) -> string { return @tr("Moved from {}", old); }
@@ -103,6 +108,8 @@ export global Tr {
 export struct AccountRow {
     id: string,
     provider: string,
+    // The signed-in user (e-mail or name) as the provider reports it; empty until known.
+    user: string,
     folder: string,
     state: int,
     // The raw message of a problem (from rclone, the OS or the provider).
@@ -1045,7 +1052,7 @@ component LogDialog inherits Dialog {
                             x: 2px;
                             y: 6px;
                             border-radius: 4px;
-                            background: r.kind == 5 ? Family.danger : r.kind == 6 ? Family.warning : r.kind == 7 ? Family.muted : Family.info;
+                            background: r.kind == 5 ? Family.danger : r.kind == 6 ? Family.warning : (r.kind == 7 || r.kind >= 10) ? Family.muted : Family.info;
                         }
                     }
                     VerticalLayout {
@@ -1265,6 +1272,8 @@ component AccountCard inherits Rectangle {
                 if root.acct.online-only && !root.acct.mounted: NeutralBadge { text: @tr("Not mounted"); }
                 Rectangle { horizontal-stretch: 1; }
             }
+            // Who is signed in (raw text from the provider); a line of its own so a long address cannot crowd the badges.
+            if root.acct.user != "": Text { text: root.acct.user; color: Family.muted; font-size: Family.caption; overflow: elide; }
             Text { text: root.acct.folder; color: Family.muted; font-size: Family.caption; overflow: elide; }
             if root.acct.quota-total != "": QuotaMeter {
                 percent: root.acct.quota-percent;

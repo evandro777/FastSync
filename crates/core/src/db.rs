@@ -457,8 +457,9 @@ fn now() -> i64 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub ts: i64,
-    /// `up`, `down`, `trash`, `delcloud`, `conflict`, `error`, `stopped`, `scan`, `move` or `movedir` (one row for a
-    /// folder renamed in the cloud: path = new folder, msg = old one).
+    /// `up`, `down`, `trash`, `delcloud`, `conflict`, `error`, `stopped`, `scan`, `move`, `movedir` (one row for a
+    /// folder renamed in the cloud: path = new folder, msg = old one), `login` (a new access token was got) or `ok`
+    /// (the card went from an error back to up to date).
     pub kind: String,
     pub path: String,
     pub size: Option<u64>,

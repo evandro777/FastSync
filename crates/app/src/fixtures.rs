@@ -37,7 +37,13 @@ fn row(provider: &str, folder: &str, state: i32, detail: &str) -> AccountRow {
         quota_total: "".into(),
         quota_percent: 0,
         quota_level: 0,
+        user: "".into(),
     }
+}
+
+fn with_user(mut r: AccountRow, user: &str) -> AccountRow {
+    r.user = user.into();
+    r
 }
 
 fn with_quota(mut r: AccountRow, used: &str, total: &str, percent: i32) -> AccountRow {
@@ -115,13 +121,19 @@ pub fn share(ui: &Main, mode: usize) {
 /// One fixture covers all three states of the list: none, one row, and one of each kind of status.
 pub fn apply(ui: &Main, mode: usize) {
     let mut all = [
-        with_quota(row("Dropbox", "/home/user/Dropbox", 0, ""), "3.1 GB", "15.0 GB", 20),
+        with_user(
+            with_quota(row("Dropbox", "/home/user/Dropbox", 0, ""), "3.1 GB", "15.0 GB", 20),
+            "someone@example.com",
+        ),
         // Amber, on the syncing card: the gauge must not read as the transfer bar below it.
-        with_quota(
-            row("Google Drive", "/home/user/GoogleDrive", 1, ""),
-            "13.4 GB",
-            "15.0 GB",
-            89,
+        with_user(
+            with_quota(
+                row("Google Drive", "/home/user/GoogleDrive", 1, ""),
+                "13.4 GB",
+                "15.0 GB",
+                89,
+            ),
+            "a.very.long.address.to.check.the.elision@some-company-domain.example.org",
         ),
         // A long path, to check the elision; and a full cloud (red).
         with_quota(
@@ -189,7 +201,7 @@ pub fn apply(ui: &Main, mode: usize) {
     (all[10].transfer, all[10].file, all[10].done, all[10].total) = (7, "Planta casa".into(), 0, 25);
     // A server-side copy: no bytes travel, so no speed.
     (all[11].transfer, all[11].file, all[11].done, all[11].total) = (8, "eTeksScopia.sh3t".into(), 20, 25);
-    let count = [0, 1, 15][mode];
+    let count = [0, 1, 16][mode];
     let mut all = all.to_vec();
     // Online only, second so the snapshot shows it: no folder to sync, the line is where the cloud opens.
     let online = AccountRow {
@@ -221,6 +233,14 @@ pub fn apply(ui: &Main, mode: usize) {
             6,
         )
     };
+    // A login the provider no longer accepts: the card words what to do, not rclone's text.
+    let expired = row(
+        "OneDrive",
+        "/home/user/OneDrive Login",
+        3,
+        &crate::cards::card_detail(ui, 3, "onedrive root: HTTP 401 AuthenticationException"),
+    );
+    all.insert(1, expired);
     all.insert(1, stuck);
     all.insert(1, browsing);
     all.insert(1, online);

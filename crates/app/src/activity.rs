@@ -30,8 +30,50 @@ fn kind_of(k: &str) -> i32 {
         "stopped" => 6,
         "move" => 8,
         "movedir" => 9,
+        "login" => 10,
+        "ok" => 11,
         _ => 7,
     }
+}
+
+/// Runs of the same error right after each other (a feed that fails every few minutes) as one entry and its count.
+/// Newest first, so the kept entry is the latest. "Copy log" does not use it: a report wants every row.
+fn collapse<'a>(rows: &[&'a LogEntry]) -> Vec<(&'a LogEntry, usize)> {
+    let mut out: Vec<(&LogEntry, usize)> = Vec::new();
+    for &e in rows {
+        match out.last_mut() {
+            Some((last, n))
+                if e.kind == "error" && last.kind == "error" && last.path == e.path && last.msg == e.msg =>
+            {
+                *n += 1
+            }
+            _ => out.push((e, 1)),
+        }
+    }
+    out
+}
+
+#[test]
+fn repeated_errors_collapse_but_other_rows_do_not() {
+    let mk = |kind: &str, msg: &str| LogEntry {
+        ts: 0,
+        kind: kind.into(),
+        path: String::new(),
+        size: None,
+        msg: msg.into(),
+    };
+    let rows = [
+        mk("error", "a"),
+        mk("error", "a"),
+        mk("error", "b"),
+        mk("up", ""),
+        mk("up", ""),
+    ];
+    let refs: Vec<&LogEntry> = rows.iter().collect();
+    let counts: Vec<usize> = collapse(&refs).iter().map(|c| c.1).collect();
+    assert_eq!(counts, [2, 1, 1, 1]);
+    assert_eq!((kind_of("login"), kind_of("ok")), (10, 11));
+    assert!(!shown(2, 10) && !shown(2, 11) && shown(0, 10));
 }
 
 /// A file that was moved, removed or kept (the "files" kinds): a size belongs to it and the last one is "last synced".
@@ -178,7 +220,22 @@ fn render(ui: &Main) {
             .into()
         }));
         let visible: Vec<&LogEntry> = all.iter().filter(|e| shown(filter, kind_of(&e.kind))).collect();
-        let rows: Vec<LogRow> = visible.iter().take(SHOWN).map(|e| row(&tr, e)).collect();
+        let rows: Vec<LogRow> = collapse(&visible)
+            .into_iter()
+            .take(SHOWN)
+            .map(|(e, n)| {
+                let mut r = row(&tr, e);
+                if n > 1 {
+                    r.meta = if r.meta.is_empty() {
+                        format!("×{n}")
+                    } else {
+                        format!("{} · ×{n}", r.meta)
+                    }
+                    .into();
+                }
+                r
+            })
+            .collect();
         // Plain text for a bug report: absolute UTC times, and the whole visible list, not only what is drawn.
         let text: String = visible
             .iter()
@@ -283,7 +340,13 @@ pub fn fixture(ui: &Main, mode: usize) {
         size,
         msg: msg.into(),
     };
+    let feed_error = "feed: onedrive root: HTTP 401 AuthenticationException";
     let all = [
+        e(5, "ok", "", None, ""),
+        e(8, "login", "", None, ""),
+        e(10, "error", "", None, feed_error),
+        e(70, "error", "", None, feed_error),
+        e(130, "error", "", None, feed_error),
         e(20, "up", "Documents/report-2026-q3.xlsx", Some(184_320), ""),
         e(25, "down", "Photos/holiday/IMG_2041.jpg", Some(4_404_019), ""),
         e(
@@ -324,7 +387,7 @@ pub fn fixture(ui: &Main, mode: usize) {
         e(2 * 86_400, "conflict", "todo.md", Some(1203), ""),
         e(3 * 86_400, "delcloud", "build/app.bin", Some(52_428_800), ""),
     ];
-    let count = [0, 3, 12][mode];
+    let count = [0, 3, 17][mode];
     LOG.with_borrow_mut(|l| *l = ("fixture".into(), all[..count].to_vec()));
     ui.set_log_name("Dropbox".into());
     // FASTSYNC_LOG_FILTER=2 shows the Problems tab (the list cannot be scrolled in a snapshot).

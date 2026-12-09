@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant, SystemTime},
@@ -58,6 +58,9 @@ enum Event {
     /// The feed answers again after failing. Its cursor did not move meanwhile, so nothing was missed: no scan, just
     /// a walk that clears the old message.
     Recovered,
+    /// rclone got a new access token for the feed (its expiry moved on): a row in the log, so a login that stops
+    /// renewing shows as the rows ceasing.
+    Renewed,
     /// The `SCAN_EVERY` timer of a provider without a feed. Ticks pile up while a long run works, so one is only
     /// taken when the last full scan ended long enough ago (`scan_due`): else a listing slower than the interval
     /// would start again the moment it ended, for ever.
@@ -851,6 +854,16 @@ fn dropbox_alias(acct: &Account, rc: &Rclone) -> Option<(String, String)> {
     Some((login.to_string(), dir.trim_matches('/').to_string()))
 }
 
+/// Who is signed in for this account (e-mail or name), asked of the provider; MEGA's is in its config. Empty when unknown.
+pub fn user_name(acct: &Account, rc: &Arc<Rclone>) -> Result<String, String> {
+    if acct.kind == "mega" {
+        return Ok(rc.config_get(&acct.id)?["user"].as_str().unwrap_or("").to_string());
+    }
+    let login = dropbox_alias(acct, rc).map_or_else(|| acct.id.clone(), |(l, _)| l);
+    let rc = rc.clone();
+    delta::account_user(&acct.kind, Box::new(move || rc.token(&login).map(|t| t.0)))
+}
+
 /// The changes of a Dropbox feed for the folder `base` (from the Dropbox root), with paths relative to it. The folder's
 /// own entry and anything outside it are dropped. Dropbox may spell the folder in another case than the alias does.
 fn relative_to(changes: Vec<Change>, base: &str) -> Vec<Change> {
@@ -1057,10 +1070,21 @@ fn work<R: Remote + 'static>(
     // Remote edits: the provider's feed, or a periodic full scan.
     let restart_feed: RestartFeed = {
         let (kind, id, rc, tx, stop) = (acct.kind.clone(), acct.id.clone(), rc.clone(), tx.clone(), stop.clone());
+        // Kept across feeds: a restarted feed must not log the same token as a new one.
+        let last_expiry = Arc::new(AtomicI64::new(0));
         // A new feed each time: its HTTP agent has no connection left over from before a suspend.
         Box::new(move |cursor, need_root, woke| {
-            let (rc, id) = (rc.clone(), id.clone());
-            let feed = make_feed(&kind, Box::new(move || rc.token(&id).map(|t| t.0)))?;
+            let (rc, id, renewed, last_expiry) = (rc.clone(), id.clone(), tx.clone(), last_expiry.clone());
+            let token = move || {
+                let (tok, exp) = rc.token(&id)?;
+                // The first token seen is only the starting point; a later expiry is a refresh.
+                let before = last_expiry.swap(exp, Ordering::Relaxed);
+                if before != 0 && exp > before {
+                    let _ = renewed.send(Event::Renewed);
+                }
+                Ok(tok)
+            };
+            let feed = make_feed(&kind, Box::new(token))?;
             let link = Arc::new(Feeding {
                 retired: AtomicBool::new(false),
                 cursor: Mutex::new(cursor),
@@ -1130,6 +1154,7 @@ fn work<R: Remote + 'static>(
         folder_lock,
         rules_text,
         rules_bad: false,
+        last_error: None,
         excluded_key,
         excluded_pending: excluded_changed,
         has_feed,
@@ -1220,6 +1245,8 @@ struct Worker<R: Remote> {
     folder_lock: Option<std::fs::File>,
     rules_text: String,
     rules_bad: bool,
+    /// The message of the last failed run, kept while its retry is pending (see `finish_run`).
+    last_error: Option<String>,
     excluded_key: String,
     excluded_pending: bool,
     has_feed: bool,
@@ -1321,6 +1348,7 @@ impl<R: Remote> Worker<R> {
             Event::Full => mark(&mut self.full, &mut self.why, "rescan"),
             Event::Retry => {}
             Event::Recovered => self.walk = true,
+            Event::Renewed => self.engine.db.log("login", "", None, ""),
             Event::Tick => {
                 if scan_due(self.last_full_end.map(|t| t.elapsed())) {
                     mark(&mut self.full, &mut self.why, "tick");
@@ -1362,6 +1390,8 @@ impl<R: Remote> Worker<R> {
                 self.engine.db.log("error", "", None, &w);
                 // The stopped card carries the buttons the user needs: a warning must not replace it.
                 if self.held.is_none() {
+                    // Remembered, so the quiet run that clears the card logs `ok` (see `after_run`).
+                    self.last_error = Some(w.clone());
                     (self.on_status)(Status::Error(w));
                 }
             }
@@ -1728,7 +1758,25 @@ impl<R: Remote> Worker<R> {
         {
             (self.new_cursor, self.dir_adds) = (None, Vec::new());
         }
-        (self.on_status)(summary(&report));
+        let mut status = summary(&report);
+        match &status {
+            Status::Error(e) | Status::Problems(e, _) => self.last_error = Some(e.clone()),
+            // A run with nothing to do (a walk, a feed batch) must not clear the error of a run that failed and is
+            // still waiting for its retry: "Up to date" while files are not synced is a lie.
+            Status::Idle(_) if !self.retry.idle() => {
+                if let Some(e) = &self.last_error {
+                    status = Status::Error(e.clone());
+                }
+            }
+            Status::Idle(_) => {
+                // The error card is replaced by a good one: the log says when, or a green card after errors is a riddle.
+                if self.last_error.take().is_some() {
+                    self.engine.db.log("ok", "", None, "");
+                }
+            }
+            _ => self.last_error = None,
+        }
+        (self.on_status)(status);
         give_back_memory();
     }
 }
@@ -2074,7 +2122,7 @@ fn poller(
                     let asked = delta::retry_hint(&e).unwrap_or_default().as_secs();
                     let (wait, warn) = back_off(root_failures, woke, asked);
                     if warn && !over() {
-                        let _ = tx.send(Event::Warn(e));
+                        let _ = tx.send(Event::Warn(format!("feed: {e}")));
                     }
                     sleep(wait);
                     root_failures += 1;
@@ -2131,7 +2179,7 @@ fn poller(
                     let asked = delta::retry_hint(&e).unwrap_or_default().as_secs();
                     let (wait, warn) = back_off(n, woke && announce, asked);
                     if warn {
-                        let _ = tx.send(Event::Warn(e));
+                        let _ = tx.send(Event::Warn(format!("feed: {e}")));
                     }
                     sleep(wait);
                 }

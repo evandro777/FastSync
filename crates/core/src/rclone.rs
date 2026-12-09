@@ -814,8 +814,15 @@ impl Rclone {
         };
         let (tok, exp) = read()?;
         if exp != 0 && exp - now_secs() < 120 {
-            let _ = self.call("operations/about", json!({"fs": format!("{remote}:")}));
-            return read();
+            let renewed = self.call("operations/about", json!({"fs": format!("{remote}:")}));
+            let (tok, exp) = read()?;
+            // Still expired after the refresh: say why, instead of letting the provider answer a bare 401.
+            if let Err(e) = renewed
+                && exp - now_secs() < 0
+            {
+                return Err(format!("login could not be renewed: {e}"));
+            }
+            return Ok((tok, exp));
         }
         Ok((tok, exp))
     }

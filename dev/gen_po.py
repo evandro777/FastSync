@@ -92,6 +92,13 @@ T = [
     ("Tr", "Moved", ["Movido"]),
     ("Tr", "Moved from {}", ["Movido de {}"]),
     ("Tr", "Folder renamed", ["Pasta renomeada"]),
+    ("Tr", "Login renewed", ["Login renovado"]),
+    ("Tr", "Back to up to date", ["De volta a Atualizado"]),
+    (
+        "Tr",
+        "The login is no longer accepted. Open Edit and press Save to log in again.",
+        ["O login não é mais aceito. Abra Editar e clique em Salvar para entrar de novo."],
+    ),
     ("Tr", "Renamed from {}", ["Renomeada de {}"]),
     ("Tr", "Last file synced: {}", ["Último arquivo sincronizado: {}"]),
     ("AccountCard", "{} problems in total, see the activity log", ["{} problemas no total, veja o registro de atividades"]),
