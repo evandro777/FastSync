@@ -69,6 +69,23 @@ impl Account {
     }
 }
 
+/// `(checked, enabled)` of a folder in the folder picker (the desktop's and the phone's). Exclude mode: checked unless
+/// it is, or sits in, an unchecked folder, and locked under one. Include mode: checked when it is, or sits in, a
+/// ticked folder, and locked under one (a folder is ticked whole; to leave a subfolder out, tick the others instead).
+/// A parent of a ticked folder shows unchecked.
+pub fn pick_state(include_only: bool, included: &[String], excluded: &[String], path: &str) -> (bool, bool) {
+    use crate::engine::{excluded as is_excluded, is_within};
+    if include_only {
+        let under = included.iter().any(|i| path != i && is_within(path, i));
+        (included.iter().any(|i| is_within(path, i)), !under)
+    } else {
+        let under = path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| is_excluded(parent, excluded));
+        (!is_excluded(path, excluded), !under)
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Store {
@@ -270,6 +287,16 @@ pub fn locate<'a>(accounts: &'a [Account], path: &Path) -> Option<(&'a Account, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_under_an_unchecked_one_cannot_be_ticked_alone() {
+        let list = vec!["Photos".to_string()];
+        let state = |p: &str| pick_state(false, &[], &list, p);
+        assert_eq!(state("Photos"), (false, true));
+        assert_eq!(state("Photos/2020"), (false, false));
+        assert_eq!(state("Photos/2020/x"), (false, false));
+        assert_eq!(state("Docs/Photos"), (true, true));
+    }
 
     #[test]
     fn the_mount_cache_of_a_removed_account_stays_only_while_a_file_is_unsent() {

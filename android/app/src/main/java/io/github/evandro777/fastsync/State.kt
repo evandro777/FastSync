@@ -97,7 +97,7 @@ internal fun Throwable.text(context: Context): String = when (this) {
     is Failure.OutsideStorage -> context.getString(R.string.err_outside)
     is Failure.FolderInUse -> context.getString(R.string.err_in_use)
     is Failure.FolderNotEmpty -> context.getString(R.string.err_not_empty)
-    is Failure.NoCloudFolder -> context.getString(R.string.err_no_cloud_folder)
+    is Failure.TickOne -> context.getString(R.string.err_tick_one)
     is Failure.NameTaken -> context.getString(R.string.err_name_taken)
     is Failure.Paused -> context.getString(R.string.err_paused)
     is Failure.NoSuchPair -> context.getString(R.string.err_no_pair)

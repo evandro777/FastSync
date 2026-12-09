@@ -4235,6 +4235,25 @@ fn a_ticked_folder_renamed_here_stops_the_run_instead_of_deleting_its_cloud_copy
 }
 
 #[test]
+fn a_ticked_folder_renamed_in_the_cloud_stops_a_run_of_paths_too() {
+    // A change feed hands the engine paths, not a full scan: the rename arrives as deletes of the old paths.
+    let mut f = Fixture::new("include-rename-paths");
+    f.engine.only = Some(vec!["Work".into(), "Keep".into()]);
+    let work: Vec<String> = ["a", "b", "c"].iter().map(|n| format!("Work/{n}.txt")).collect();
+    for p in &work {
+        write(f.remote(p), "w", 100);
+    }
+    for n in 0..12 {
+        write(f.remote(&format!("Keep/{n}.txt")), "k", 100);
+    }
+    f.engine.full_scan();
+    fs::rename(f.remote("Work"), f.remote("Job")).unwrap();
+    let r = f.engine.sync_paths(&work);
+    assert!(r.aborted.is_some(), "{r:?}");
+    assert!(f.local("Work/a.txt").exists(), "the local copy stays");
+}
+
+#[test]
 fn a_ticked_folder_renamed_in_the_cloud_stops_the_run_instead_of_trashing_the_local_copy() {
     let mut f = Fixture::new("include-rename-cloud");
     f.engine.only = Some(vec!["Work".into(), "Keep".into()]);

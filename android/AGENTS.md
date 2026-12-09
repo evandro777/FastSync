@@ -82,6 +82,12 @@ It has never been run in anger: the first PR is its real test.
 - Dropbox login: `Rclone::login` with rclone's callback on `127.0.0.1:53682`, opened in the phone's browser. The embedded
   client ID is used only when CI passes `FASTSYNC_DROPBOX_CLIENT_ID`; a local build uses rclone's shared one.
 
+## Folders page (Include / Exclude)
+
+Same choice as the desktop's folders dialog (`docs/ENGINE.md`, "Folder choice"): two radio rows, **All but the unticked folders** (Exclude) and **Only the ticked folders** (Include). The engine already honoured both (`Account::scope`). Ticks are **staged, saved once** as on the desktop: the page holds a `Choice` (`include_only`, `included`, `excluded`), `row_state` and `toggle_choice` are pure bridge functions over it (rows from the shared `accounts::pick_state`), and `save_choice` / `add_pair(.., choice)` write it in one `update_pair`. `folderChoice` (Screens.kt) is the picker shared by the Add and Folders pages. Each mode keeps its own list. An Include choice may never be empty (`Failure::TickOne`; the Save button is off then). Saving a choice that takes folders out asks for a yes first (`narrows`: what is out goes to the phone folder's trash, never the cloud copy). A `stopped` row `include:<dir>` has its own text. Untested on a phone.
+
+A pair is always the **whole Dropbox** (the alias is `login:`, `Pair.cloud` is `""`, the UI says "the whole Dropbox"), narrowed by the choice; there is no per-pair cloud folder any more. The feed, web link and engine already handled an empty base. Pairs made by older builds with a cloud folder keep working.
+
 ## Not done
 
 Drive/OneDrive/MEGA, SD cards, instant sync, Browse cloud, share links, editing a pair's phone or cloud folder (remove and add again), a test

@@ -38,7 +38,7 @@ pub enum Failure {
     OutsideStorage,
     FolderInUse,
     FolderNotEmpty,
-    NoCloudFolder,
+    TickOne,
     NameTaken,
     Paused,
     NoSuchPair,
@@ -54,7 +54,7 @@ impl std::fmt::Display for Failure {
             Self::OutsideStorage => "the folder must be inside the phone's own storage",
             Self::FolderInUse => "another folder pair already uses this folder",
             Self::FolderNotEmpty => "the folder is not empty",
-            Self::NoCloudFolder => "choose a cloud folder, not the whole cloud",
+            Self::TickOne => "tick at least one folder, or go back to all but the unticked folders",
             Self::NameTaken => "a file or folder with that name is already there",
             Self::Paused => "this folder pair is paused",
             Self::NoSuchPair => "no such folder pair",
@@ -76,6 +76,8 @@ pub struct Pair {
     pub local: String,
     pub cloud: String,
     pub download_only: bool,
+    /// Only the ticked folders sync (Include mode).
+    pub include_only: bool,
     pub paused: bool,
     /// A stop of the delete guard still waiting for an answer.
     pub held: Option<Stop>,
@@ -150,15 +152,46 @@ pub struct DirRow {
     pub enabled: bool,
 }
 
-fn dir_row(path: String, unticked: &[String]) -> DirRow {
-    let under = path
-        .rsplit_once('/')
-        .is_some_and(|(parent, _)| engine::excluded(parent, unticked));
-    DirRow {
-        checked: !engine::excluded(&path, unticked),
-        enabled: !under,
-        path,
+/// Which folders sync, as the page holds it while the user ticks (nothing is saved until `save_choice` or `add_pair`).
+/// `include_only` = only the `included` folders sync; otherwise everything but the `excluded` ones. Each mode keeps its
+/// own list, so switching back finds the ticks as they were.
+#[derive(Clone, Default, uniffi::Record)]
+pub struct Choice {
+    pub include_only: bool,
+    pub included: Vec<String>,
+    pub excluded: Vec<String>,
+}
+
+/// How a folder shows in the picker for this choice.
+#[uniffi::export]
+pub fn row_state(choice: Choice, path: String) -> DirRow {
+    let (checked, enabled) = accounts::pick_state(choice.include_only, &choice.included, &choice.excluded, &path);
+    DirRow { path, checked, enabled }
+}
+
+/// The choice after one tick, in the choice's own mode.
+#[uniffi::export]
+pub fn toggle_choice(choice: Choice, path: String, checked: bool) -> Choice {
+    let mut c = choice;
+    if c.include_only {
+        c.included = engine::toggle_included(&c.included, &path, checked);
+    } else {
+        c.excluded = engine::toggle_excluded(&c.excluded, &path, checked);
     }
+    c
+}
+
+/// An Include choice may never be empty: nothing would sync and every local copy would go to the trash.
+fn check_choice(c: &Choice) -> Result<(), Failure> {
+    if c.include_only && c.included.is_empty() {
+        Err(Failure::TickOne)
+    } else {
+        Ok(())
+    }
+}
+
+fn apply_choice(a: &mut Account, c: Choice) {
+    (a.include_only, a.included, a.excluded) = (c.include_only, c.included, c.excluded);
 }
 
 #[derive(uniffi::Record)]
@@ -348,6 +381,7 @@ pub fn pairs() -> Result<Vec<Pair>, Failure> {
                 local: a.local,
                 cloud,
                 download_only: a.download_only,
+                include_only: a.include_only,
                 paused: a.paused,
                 held,
                 last_run,
@@ -398,25 +432,25 @@ pub fn remove_pair(id: String) -> Result<(), Failure> {
     }
 }
 
-/// Syncs the cloud folder `cloud_dir` with the phone folder `local`, which must be new or empty.
+/// Syncs the whole Dropbox, narrowed by `choice`, with the phone folder `local`, which must be new or empty.
 #[uniffi::export]
-pub fn add_pair(cloud_dir: String, local: String, download_only: bool) -> Result<(), Failure> {
+pub fn add_pair(local: String, download_only: bool, choice: Choice) -> Result<(), Failure> {
     let _busy = busy()?;
     let rc = rclone()?;
     let mut all = accounts::load();
     check_local(&local, &all)?;
-    if cloud_dir.trim_matches('/').is_empty() {
-        return Err(Failure::NoCloudFolder);
-    }
+    check_choice(&choice)?;
     let id = accounts::new_id(&all);
-    rc.create_alias(&id, &format!("{LOGIN}:{}", cloud_dir.trim_matches('/')))?;
-    all.push(Account {
+    rc.create_alias(&id, &format!("{LOGIN}:"))?;
+    let mut account = Account {
         id: id.clone(),
         kind: "dropbox".into(),
         local,
         download_only,
         ..Account::default()
-    });
+    };
+    apply_choice(&mut account, choice);
+    all.push(account);
     accounts::save(&all);
     // `save` only prints a failure.
     if !accounts::load().iter().any(|a| a.id == id) {
@@ -454,24 +488,30 @@ pub fn set_paused(id: String, on: bool) -> Result<(), Failure> {
     update_pair(&id, |a| a.paused = on)
 }
 
-/// The cloud folders directly in `path` of a pair (`""` = the pair's cloud folder), each with whether it syncs.
+/// The cloud folders directly in `path` of a pair (`""` = the pair's cloud folder).
 #[uniffi::export]
-pub fn pair_dirs(id: String, path: String) -> Result<Vec<DirRow>, Failure> {
-    let a = pair(&id)?;
-    Ok(rclone()?
-        .list_dirs(&format!("{id}:"), &path, &[])?
-        .into_iter()
-        .map(|p| dir_row(p, &a.excluded))
-        .collect())
+pub fn pair_dirs(id: String, path: String) -> Result<Vec<String>, Failure> {
+    Ok(rclone()?.list_dirs(&format!("{id}:"), &path, &[])?)
 }
 
-/// Ticks or unticks a cloud folder of a pair. Unticking moves what was synced from it into the trash at the next
-/// sync (the cloud copy stays); ticking downloads it again.
+/// The folder choice a pair has now: what the Folders page starts from.
 #[uniffi::export]
-pub fn set_folder_checked(id: String, path: String, checked: bool) -> Result<(), Failure> {
-    update_pair(&id, |a| {
-        a.excluded = engine::toggle_excluded(&a.excluded, &path, checked)
+pub fn pair_choice(id: String) -> Result<Choice, Failure> {
+    let a = pair(&id)?;
+    Ok(Choice {
+        include_only: a.include_only,
+        included: a.included,
+        excluded: a.excluded,
     })
+}
+
+/// Saves what the Folders page ticked, once. Whatever is now out (unticked, or not ticked in Include mode) moves from
+/// the phone into the trash at the next sync (the cloud copy stays); what is back in downloads. An empty Include
+/// choice is refused (`TickOne`).
+#[uniffi::export]
+pub fn save_choice(id: String, choice: Choice) -> Result<(), Failure> {
+    check_choice(&choice)?;
+    update_pair(&id, |a| apply_choice(a, choice))
 }
 
 fn check_local(local: &str, pairs: &[Account]) -> Result<(), Failure> {
@@ -825,6 +865,40 @@ mod tests {
     }
 
     #[test]
+    fn each_mode_keeps_its_own_list_and_include_never_ends_empty() {
+        let c = toggle_choice(Choice::default(), "Old".into(), false);
+        assert_eq!(c.excluded, ["Old"]);
+        let c = toggle_choice(
+            Choice {
+                include_only: true,
+                ..c
+            },
+            "Work".into(),
+            true,
+        );
+        assert!(c.include_only && c.included == ["Work"] && c.excluded == ["Old"]);
+        // Several folders are ticked before one save, and a parent takes in what was ticked under it.
+        let c = toggle_choice(c, "Docs/a".into(), true);
+        let c = toggle_choice(c, "Docs".into(), true);
+        assert_eq!(c.included, ["Work", "Docs"]);
+        let emptied = toggle_choice(toggle_choice(c.clone(), "Work".into(), false), "Docs".into(), false);
+        assert!(
+            matches!(check_choice(&emptied), Err(Failure::TickOne)),
+            "an empty Include is refused"
+        );
+        assert!(check_choice(&c).is_ok());
+        let back = toggle_choice(
+            Choice {
+                include_only: false,
+                ..c
+            },
+            "Pics".into(),
+            false,
+        );
+        assert!(!back.include_only && back.included == ["Work", "Docs"] && back.excluded == ["Old", "Pics"]);
+    }
+
+    #[test]
     fn a_background_run_does_not_wait_for_another() {
         let _other = try_busy().unwrap();
         assert!(sync_all().is_ok_and(|done| done.is_empty()));
@@ -848,15 +922,35 @@ mod tests {
 
     #[test]
     fn a_folder_inside_an_unticked_one_cannot_be_ticked_alone() {
-        let list = vec!["Photos".to_string()];
+        let a = Choice {
+            excluded: vec!["Photos".to_string()],
+            ..Choice::default()
+        };
         let (top, inside, other) = (
-            dir_row("Photos".into(), &list),
-            dir_row("Photos/2020".into(), &list),
-            dir_row("Notes".into(), &list),
+            row_state(a.clone(), "Photos".into()),
+            row_state(a.clone(), "Photos/2020".into()),
+            row_state(a, "Notes".into()),
         );
         assert!(!top.checked && top.enabled, "it can be ticked again");
         assert!(!inside.checked && !inside.enabled);
         assert!(other.checked && other.enabled);
+    }
+
+    #[test]
+    fn include_mode_rows_are_ticked_inside_a_ticked_folder_and_locked_under_it() {
+        let a = Choice {
+            include_only: true,
+            included: vec!["Work".to_string()],
+            ..Choice::default()
+        };
+        let (top, inside, other) = (
+            row_state(a.clone(), "Work".into()),
+            row_state(a.clone(), "Work/x".into()),
+            row_state(a, "Notes".into()),
+        );
+        assert!(top.checked && top.enabled);
+        assert!(inside.checked && !inside.enabled);
+        assert!(!other.checked && other.enabled);
     }
 
     #[test]

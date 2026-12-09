@@ -12,7 +12,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -70,22 +72,11 @@ private fun sharedPath(tree: Uri): String? {
 @Composable
 internal fun AddPage() {
     val context = LocalContext.current
-    var cloud by rememberSaveable { mutableStateOf("") }
     var local by rememberSaveable { mutableStateOf("") }
     var downloadOnly by rememberSaveable { mutableStateOf(false) }
-    var dirs by remember { mutableStateOf<List<String>?>(null) }
-    var error by remember { mutableStateOf("") }
-    LaunchedEffect(cloud) {
-        dirs = null
-        error = ""
-        try {
-            dirs = withContext(Dispatchers.IO) { listDirs(cloud) }
-        } catch (e: Failure) {
-            error = e.text(context)
-        }
-    }
-    // Back goes up one cloud folder before it leaves the page.
-    BackHandler(cloud.isNotEmpty()) { cloud = cloud.substringBeforeLast('/', "") }
+    // The whole Dropbox unless the user ticks folders: the same choice as the desktop's, saved once with the pair.
+    var choice by remember { mutableStateOf(Choice(false, emptyList(), emptyList())) }
+    val dirs = rememberDirs { listDirs(it) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             val path = sharedPath(uri)
@@ -102,28 +93,19 @@ internal fun AddPage() {
         }
         item { SwitchRow(stringResource(R.string.add_download_only), null, downloadOnly) { downloadOnly = it } }
         item {
-            Text(if (cloud.isEmpty()) stringResource(R.string.cloud_open) else stringResource(R.string.dropbox_folder, cloud))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = idle && State.allFiles && cloud.isNotEmpty() && local.isNotEmpty(), onClick = {
+            val everything = !choice.includeOnly && choice.excluded.isEmpty()
+            Button(
+                enabled = idle && State.allFiles && local.isNotEmpty() && !(choice.includeOnly && choice.included.isEmpty()),
+                onClick = {
                     State.run(context, context.getString(R.string.busy_adding)) {
-                        withContext(Dispatchers.IO) { addPair(cloud, local, downloadOnly) }
+                        withContext(Dispatchers.IO) { addPair(local, downloadOnly, choice) }
                         State.refresh(context.filesDir.path)
                         State.page = Page.Main
                     }
-                }) { Text(stringResource(R.string.sync_this)) }
-            }
+                },
+            ) { Text(stringResource(if (everything) R.string.sync_all else R.string.sync_chosen)) }
         }
-        if (cloud.isNotEmpty()) item { FolderRow("..") { cloud = cloud.substringBeforeLast('/', "") } }
-        val found = dirs
-        if (error.isNotEmpty()) {
-            item { Text(error) }
-        } else if (found == null) {
-            item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        } else if (found.isEmpty()) {
-            item { Text(stringResource(R.string.no_subfolders)) }
-        } else {
-            items(found) { dir -> FolderRow(dir.substringAfterLast('/')) { cloud = dir } }
-        }
+        folderChoice(dirs, choice, idle) { choice = it }
     }
 }
 
@@ -160,7 +142,7 @@ internal fun LogPage(pair: Pair) {
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Header(stringResource(R.string.log_title, pair.cloud))
+            Header(stringResource(R.string.log_title, pair.cloud.ifEmpty { stringResource(R.string.root_name) }))
             if (error.isNotEmpty()) Text(error)
             if (lines?.isEmpty() == true) Text(stringResource(R.string.log_empty))
         }
@@ -173,6 +155,7 @@ internal fun LogPage(pair: Pair) {
                     when {
                         line.kind != "stopped" -> line.path
                         line.path.startsWith("folder:") -> stringResource(R.string.stop_folder, line.path.removePrefix("folder:"))
+                        line.path.startsWith("include:") -> stringResource(R.string.stop_include, line.path.removePrefix("include:"))
                         else -> stringResource(R.string.stop_share)
                     },
                 )
@@ -197,7 +180,7 @@ internal fun EditPage(id: String) {
     val idle = State.busy.isEmpty()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Header(stringResource(R.string.edit_title, pair.cloud))
+            Header(stringResource(R.string.edit_title, pair.cloud.ifEmpty { stringResource(R.string.root_name) }))
             StatusLines()
         }
         item {
@@ -270,62 +253,128 @@ internal fun EditPage(id: String) {
 @Composable
 internal fun FoldersPage(id: String) {
     val context = LocalContext.current
-    var path by rememberSaveable { mutableStateOf("") }
-    var rows by remember { mutableStateOf<List<DirRow>?>(null) }
+    val dirs = rememberDirs { pairDirs(id, it) }
+    var saved by remember { mutableStateOf<Choice?>(null) }
+    var draft by remember { mutableStateOf<Choice?>(null) }
     var error by remember { mutableStateOf("") }
-    var reload by remember { mutableIntStateOf(0) }
-    var unticking by remember { mutableStateOf<DirRow?>(null) }
-    LaunchedEffect(path, reload) {
-        error = ""
+    var narrowing by remember { mutableStateOf(false) }
+    LaunchedEffect(id) {
         try {
-            rows = withContext(Dispatchers.IO) { pairDirs(id, path) }
+            val now = withContext(Dispatchers.IO) { pairChoice(id) }
+            saved = now
+            draft = now
         } catch (e: Failure) {
             error = e.text(context)
         }
     }
-    // Back goes up one folder before it leaves the page.
-    BackHandler(path.isNotEmpty()) { path = path.substringBeforeLast('/', "") }
-    fun set(row: DirRow, checked: Boolean) = State.run(context, context.getString(R.string.busy_saving)) {
-        try {
-            withContext(Dispatchers.IO) { setFolderChecked(id, row.path, checked) }
-        } finally {
-            reload++
-        }
-    }
     val idle = State.busy.isEmpty()
+    fun save(choice: Choice) = State.run(context, context.getString(R.string.busy_saving)) {
+        withContext(Dispatchers.IO) { saveChoice(id, choice) }
+        State.page = Page.Main
+    }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         item {
             Header(stringResource(R.string.folders_title))
-            Text(stringResource(R.string.folders_help), style = MaterialTheme.typography.bodySmall)
             StatusLines()
+            if (error.isNotEmpty()) Text(error)
         }
-        if (path.isNotEmpty()) item { FolderRow("..") { path = path.substringBeforeLast('/', "") } }
-        val found = rows
-        if (error.isNotEmpty()) {
-            item { Text(error) }
-        } else if (found == null) {
+        val now = draft
+        val before = saved
+        if (now != null && before != null) {
+            folderChoice(dirs, now, idle) { draft = it }
+            item {
+                Button(
+                    enabled = idle && now != before && !(now.includeOnly && now.included.isEmpty()),
+                    // Leaving something out moves its phone copy to the trash: ask first, as the cloud keeps its copy.
+                    onClick = { if (narrows(before, now)) narrowing = true else save(now) },
+                ) { Text(stringResource(R.string.save_folders)) }
+            }
+        } else if (error.isEmpty()) {
             item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        } else if (found.isEmpty()) {
-            item { Text(stringResource(R.string.no_subfolders)) }
-        } else {
-            items(found, key = { it.path }) { row ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = row.checked, enabled = idle && row.enabled, onCheckedChange = { on ->
-                        if (on) set(row, true) else unticking = row
-                    })
-                    Text(
-                        row.path.substringAfterLast('/'),
-                        Modifier.weight(1f).clickable { path = row.path }.padding(vertical = 12.dp),
-                    )
-                }
+        }
+    }
+    val now = draft
+    if (narrowing && now != null) {
+        Confirm(
+            stringResource(R.string.narrow_title), stringResource(R.string.narrow_text),
+            stringResource(R.string.narrow_confirm), { save(now) },
+        ) { narrowing = false }
+    }
+}
+
+/** Whether saving [new] over [old] takes a folder out of the sync, so its phone copy goes to the trash. */
+private fun narrows(old: Choice, new: Choice): Boolean =
+    new.includeOnly || new.excluded.any { it !in (if (old.includeOnly) emptyList() else old.excluded) }
+
+/** The cloud folders under one path of a picker, with the page's way of going up (the back button too). */
+internal class Dirs(val path: String, val names: List<String>?, val error: String, val open: (String) -> Unit)
+
+@Composable
+internal fun rememberDirs(list: suspend (String) -> List<String>): Dirs {
+    val context = LocalContext.current
+    var path by rememberSaveable { mutableStateOf("") }
+    var names by remember { mutableStateOf<List<String>?>(null) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(path) {
+        names = null
+        error = ""
+        try {
+            names = withContext(Dispatchers.IO) { list(path) }
+        } catch (e: Failure) {
+            error = e.text(context)
+        }
+    }
+    BackHandler(path.isNotEmpty()) { path = path.substringBeforeLast('/', "") }
+    return Dirs(path, names, error) { path = it }
+}
+
+/**
+ * The folder picker of the Add and Folders pages: the two modes, then the folders with a checkbox each. Ticks only
+ * change [choice] (`change`); the page saves it once, as the desktop dialog does.
+ */
+internal fun LazyListScope.folderChoice(dirs: Dirs, choice: Choice, enabled: Boolean, change: (Choice) -> Unit) {
+    item {
+        ModeRow(stringResource(R.string.folders_mode_exclude), !choice.includeOnly, enabled) { change(choice.copy(includeOnly = false)) }
+        ModeRow(stringResource(R.string.folders_mode_include), choice.includeOnly, enabled) { change(choice.copy(includeOnly = true)) }
+        Text(
+            stringResource(if (choice.includeOnly) R.string.folders_help_include else R.string.folders_help),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (choice.includeOnly && choice.included.isEmpty()) {
+            Text(stringResource(R.string.folders_tick_first), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (dirs.path.isNotEmpty()) item { FolderRow("..") { dirs.open(dirs.path.substringBeforeLast('/', "")) } }
+    val found = dirs.names
+    if (dirs.error.isNotEmpty()) {
+        item { Text(dirs.error) }
+    } else if (found == null) {
+        item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+    } else if (found.isEmpty()) {
+        item { Text(stringResource(R.string.no_subfolders)) }
+    } else {
+        items(found, key = { it }) { path ->
+            val row = rowState(choice, path)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = row.checked,
+                    enabled = enabled && row.enabled,
+                    onCheckedChange = { on -> change(toggleChoice(choice, path, on)) },
+                )
+                Text(path.substringAfterLast('/'), Modifier.weight(1f).clickable { dirs.open(path) }.padding(vertical = 12.dp))
             }
         }
     }
-    unticking?.let { row ->
-        Confirm(
-            stringResource(R.string.untick_title), stringResource(R.string.untick_text, row.path),
-            stringResource(R.string.untick_confirm), { set(row, false) },
-        ) { unticking = null }
+}
+
+@Composable
+private fun ModeRow(name: String, selected: Boolean, enabled: Boolean, choose: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected, enabled, Role.RadioButton, onClick = choose),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
+        Text(name, Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp))
     }
 }
 
@@ -346,7 +395,7 @@ internal fun TrashPage(id: String) {
     val idle = State.busy.isEmpty()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Header(stringResource(R.string.trash_title, State.pairs.find { it.id == id }?.cloud.orEmpty()))
+            Header(stringResource(R.string.trash_title, State.pairs.find { it.id == id }?.cloud.orEmpty().ifEmpty { stringResource(R.string.root_name) }))
             Text(stringResource(R.string.trash_help), style = MaterialTheme.typography.bodySmall)
             StatusLines()
             if (error.isNotEmpty()) Text(error)

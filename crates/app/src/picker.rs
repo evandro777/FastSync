@@ -71,21 +71,11 @@ pub(crate) fn dir_rows(dirs: Vec<String>, depth: i32) -> Vec<PickRow> {
         .collect()
 }
 
-/// A folder under an unchecked one cannot be ticked on its own.
-pub(crate) fn under_unchecked(path: &str, list: &[String]) -> bool {
-    path.rsplit_once('/').is_some_and(|(parent, _)| excluded(parent, list))
-}
-
 /// `(checked, enabled)` of a folder. Exclude mode: checked unless it is, or sits in, an unchecked folder, and locked
 /// under one. Include mode: checked when it is, or sits in, a ticked folder, and locked under one (a folder is ticked
 /// whole; to leave a subfolder out, tick the others instead). A parent of a ticked folder shows unchecked.
 pub(crate) fn pick_state(p: &Picker, path: &str) -> (bool, bool) {
-    if p.include_only {
-        let under = p.included.iter().any(|i| path != i && is_within(path, i));
-        (p.included.iter().any(|i| is_within(path, i)), !under)
-    } else {
-        (!excluded(path, &p.excluded), !under_unchecked(path, &p.excluded))
-    }
+    fastsync_core::accounts::pick_state(p.include_only, &p.included, &p.excluded, path)
 }
 
 /// A click on a row of the picker. Nothing for a locked row.

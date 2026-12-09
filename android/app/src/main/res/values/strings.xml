@@ -72,8 +72,6 @@
     <string name="phone_chosen">Phone: %1$s</string>
     <string name="choose_phone">Choose phone folder</string>
     <string name="phone_outside">Choose a folder in the phone\'s own storage.</string>
-    <string name="cloud_open">Open the Dropbox folder to sync:</string>
-    <string name="sync_this">Sync this folder</string>
     <string name="no_subfolders">No folders in here.</string>
     <string name="add_download_only">Only download from Dropbox (the phone folder mirrors it)</string>
 
@@ -108,10 +106,19 @@
 
     <!-- Folders page -->
     <string name="folders_title">Folders to sync</string>
-    <string name="folders_help">Untick the folders you do not want on the phone. New folders sync by default.</string>
-    <string name="untick_title">Stop syncing this folder?</string>
-    <string name="untick_text">What was synced from %1$s moves to the phone folder\'s trash at the next sync. It stays in Dropbox.</string>
-    <string name="untick_confirm">Stop syncing</string>
+    <string name="folders_help">Untick the folders you do not want on the phone. A folder created later, here or in Dropbox, is synced.</string>
+    <string name="folders_help_include">Only the ticked folders are synced. A folder created later, here or in Dropbox, and files outside them are not. A folder you leave unticked moves from the phone to the trash; it stays in Dropbox.</string>
+    <string name="folders_mode_exclude">All but the unticked folders</string>
+    <string name="folders_mode_include">Only the ticked folders</string>
+    <string name="folders_tick_first">Tick at least one folder.</string>
+    <string name="include_only_tag">Only ticked folders</string>
+    <string name="save_folders">Save</string>
+    <string name="sync_chosen">Sync the chosen folders</string>
+    <string name="narrow_title">Stop syncing some folders?</string>
+    <string name="narrow_text">What was synced from the folders you left out moves to the phone folder\'s trash at the next sync. It stays in Dropbox.</string>
+    <string name="narrow_confirm">Save</string>
+    <string name="stop_include">The ticked folder %1$s is gone on one side (renamed or deleted), so its copy on the other side would be deleted. If it was renamed, tick the new name under Folders.</string>
+    <string name="err_tick_one">Tick at least one folder, or go back to all but the unticked folders.</string>
 
     <!-- Trash page -->
     <string name="trash_title">Trash: %1$s</string>
@@ -170,7 +177,9 @@
     <string name="err_outside">The folder must be inside the phone\'s own storage.</string>
     <string name="err_in_use">Another folder pair already uses this folder.</string>
     <string name="err_not_empty">The folder is not empty.</string>
-    <string name="err_no_cloud_folder">Choose a Dropbox folder, not the whole Dropbox.</string>
+    <string name="root_name">Dropbox</string>
+    <string name="sync_all">Sync the whole Dropbox</string>
+    <string name="whole_dropbox">Dropbox: the whole Dropbox</string>
     <string name="err_name_taken">A file or folder with that name is already there.</string>
     <string name="err_paused">This folder pair is paused.</string>
     <string name="err_no_pair">No such folder pair.</string>

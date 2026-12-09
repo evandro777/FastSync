@@ -1,6 +1,6 @@
 use fastsync_core::{
     accounts::{self, Account},
-    engine::{self, empty_trash, excluded, is_within, purge_trash, toggle_excluded, toggle_included, trash_usage},
+    engine::{self, empty_trash, purge_trash, toggle_excluded, toggle_included, trash_usage},
     rclone::{self, Rclone, exclusions, is_embedded_client},
     runner::{self, Runner, Status},
     settings::{MAX_TRASH_DAYS, MAX_WALK_MINUTES, Settings},
@@ -1328,13 +1328,6 @@ mod tests {
         assert_eq!(locale_code("pt_BR.UTF-8"), "pt_BR");
         assert_eq!(locale_code("pt_BR@euro"), "pt_BR");
         assert_eq!(locale_code("C"), "C");
-    }
-
-    #[test]
-    fn a_folder_under_an_unchecked_one_cannot_be_ticked_alone() {
-        let list = vec!["Photos".to_string()];
-        assert!(under_unchecked("Photos/2020", &list) && under_unchecked("Photos/2020/x", &list));
-        assert!(!under_unchecked("Photos", &list) && !under_unchecked("Docs/Photos", &list));
     }
 
     #[test]

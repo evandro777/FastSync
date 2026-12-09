@@ -72,8 +72,6 @@
     <string name="phone_chosen">Celular: %1$s</string>
     <string name="choose_phone">Escolher pasta do celular</string>
     <string name="phone_outside">Escolha uma pasta no armazenamento do próprio celular.</string>
-    <string name="cloud_open">Abra a pasta do Dropbox para sincronizar:</string>
-    <string name="sync_this">Sincronizar esta pasta</string>
     <string name="no_subfolders">Nenhuma pasta aqui.</string>
     <string name="add_download_only">Somente download do Dropbox (a pasta do celular espelha o Dropbox)</string>
 
@@ -108,10 +106,19 @@
 
     <!-- Folders page -->
     <string name="folders_title">Pastas para sincronizar</string>
-    <string name="folders_help">Desmarque as pastas que você não quer no celular. Pastas novas são sincronizadas por padrão.</string>
-    <string name="untick_title">Parar de sincronizar esta pasta?</string>
-    <string name="untick_text">O que foi sincronizado de %1$s vai para a lixeira da pasta do celular na próxima sincronização. Continua no Dropbox.</string>
-    <string name="untick_confirm">Parar de sincronizar</string>
+    <string name="folders_help">Desmarque as pastas que você não quer no celular. Uma pasta criada depois, aqui ou no Dropbox, é sincronizada.</string>
+    <string name="folders_help_include">Somente as pastas marcadas são sincronizadas. Uma pasta criada depois, aqui ou no Dropbox, e os arquivos fora delas não são. Uma pasta que você deixar desmarcada vai do celular para a lixeira; continua no Dropbox.</string>
+    <string name="folders_mode_exclude">Todas menos as pastas desmarcadas</string>
+    <string name="folders_mode_include">Só as pastas marcadas</string>
+    <string name="folders_tick_first">Marque pelo menos uma pasta.</string>
+    <string name="include_only_tag">Só pastas marcadas</string>
+    <string name="save_folders">Salvar</string>
+    <string name="sync_chosen">Sincronizar as pastas escolhidas</string>
+    <string name="narrow_title">Parar de sincronizar algumas pastas?</string>
+    <string name="narrow_text">O que foi sincronizado das pastas que você deixou de fora vai para a lixeira da pasta do celular na próxima sincronização. Continua no Dropbox.</string>
+    <string name="narrow_confirm">Salvar</string>
+    <string name="stop_include">A pasta marcada %1$s sumiu de um dos lados (renomeada ou apagada), então a cópia no outro lado seria apagada. Se foi renomeada, marque o novo nome em Pastas.</string>
+    <string name="err_tick_one">Marque pelo menos uma pasta, ou volte para todas menos as desmarcadas.</string>
 
     <!-- Trash page -->
     <string name="trash_title">Lixeira: %1$s</string>
@@ -170,7 +177,9 @@
     <string name="err_outside">A pasta deve estar no armazenamento do próprio celular.</string>
     <string name="err_in_use">Outro par de pastas já usa esta pasta.</string>
     <string name="err_not_empty">A pasta não está vazia.</string>
-    <string name="err_no_cloud_folder">Escolha uma pasta do Dropbox, não o Dropbox inteiro.</string>
+    <string name="root_name">Dropbox</string>
+    <string name="sync_all">Sincronizar o Dropbox inteiro</string>
+    <string name="whole_dropbox">Dropbox: o Dropbox inteiro</string>
     <string name="err_name_taken">Já existe um arquivo ou pasta com esse nome.</string>
     <string name="err_paused">Este par de pastas está pausado.</string>
     <string name="err_no_pair">Esse par de pastas não existe.</string>

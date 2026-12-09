@@ -142,9 +142,13 @@ private fun PairCard(pair: Pair, idle: Boolean) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(pair.local.removePrefix("${Environment.getExternalStorageDirectory().path}/"), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.dropbox_folder, pair.cloud), style = MaterialTheme.typography.bodySmall)
+            Text(
+                if (pair.cloud.isEmpty()) stringResource(R.string.whole_dropbox) else stringResource(R.string.dropbox_folder, pair.cloud),
+                style = MaterialTheme.typography.bodySmall,
+            )
             val tags = listOfNotNull(
                 if (pair.downloadOnly) stringResource(R.string.download_only) else null,
+                if (pair.includeOnly) stringResource(R.string.include_only_tag) else null,
                 if (pair.paused) stringResource(R.string.paused) else null,
             )
             if (tags.isNotEmpty()) Text(tags.joinToString(" · "), style = MaterialTheme.typography.labelMedium)
