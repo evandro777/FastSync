@@ -221,17 +221,20 @@ private fun SyncProgress() {
 }
 
 internal fun syncNow(context: Context, pair: Pair, delete: Boolean? = null) =
-    State.run(context, context.getString(R.string.busy_syncing), service = true) {
+    State.run(context, context.getString(R.string.busy_syncing), service = true) { runSync(context, pair.id, delete) }
+
+/** The body of a manual sync, inside a `State.run` job (Add runs it too, right after saving the pair). */
+internal suspend fun CoroutineScope.runSync(context: Context, id: String, delete: Boolean? = null) {
         // Asked again at the moment of the run: without it, hidden files would read as deleted.
         check(Environment.isExternalStorageManager()) { context.getString(R.string.access_off) }
-        State.syncing = pair.id
+        State.syncing = id
         State.progress = null
         State.cancelling = false
-        Alerts.clearPair(context, pair.id)
+        Alerts.clearPair(context, id)
         try {
             val run = async(Dispatchers.IO) {
-                if (delete != null) resolve(pair.id, delete)
-                sync(pair.id)
+                if (delete != null) resolve(id, delete)
+                sync(id)
             }
             while (run.isActive) {
                 delay(500)

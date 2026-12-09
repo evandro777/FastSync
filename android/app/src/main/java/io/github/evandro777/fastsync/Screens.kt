@@ -110,12 +110,14 @@ private fun AddForm(account: String) {
             Button(
                 enabled = idle && State.allFiles && local.isNotEmpty() && !(choice.includeOnly && choice.included.isEmpty()),
                 onClick = {
-                    State.run(context, context.getString(R.string.busy_adding)) {
+                    State.run(context, context.getString(R.string.busy_adding), service = true) {
                         withContext(Dispatchers.IO) { addPair(account, local, downloadOnly, choice) }
                         State.refresh(context.filesDir.path)
                         State.adding = null
                         State.forget(account)
                         State.page = Page.Main
+                        // As on the desktop, a new pair starts syncing at once (the pair's id is the login's).
+                        runSync(context, account)
                     }
                 },
             ) { Text(stringResource(if (everything) R.string.sync_all else R.string.sync_chosen)) }
