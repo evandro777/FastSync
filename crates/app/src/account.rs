@@ -309,6 +309,8 @@ pub(crate) fn begin_edit(ui: &Main, id: &str, local: String, download_only: bool
                     local,
                     adding: false,
                     excluded: acct.excluded,
+                    include_only: acct.include_only,
+                    included: acct.included,
                     download_only,
                     ..Default::default()
                 };

@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     CASE_TMP, COPY_MIN, Engine, Kind, Moved, PAIR_TRIES, PARALLEL, Phase, Planned, Progress, Remote, Report, Work,
-    excluded, local_sig, log_done, log_failed, move_dir_by_case, refuse, sig_item, spelling_kept, under_symlink,
+    local_sig, log_done, log_failed, move_dir_by_case, refuse, sig_item, spelling_kept, under_symlink,
 };
 use crate::{
     decide::{Action, Base},
@@ -431,7 +431,7 @@ impl<R: Remote> Engine<R> {
             crate::debug::log(|| format!("folder copy {a} -> {b} not used: {why}"));
             None
         };
-        if excluded(a, &self.excluded) || excluded(b, &self.excluded) {
+        if self.scope().skips(a) || self.scope().skips(b) {
             return no("a folder is unchecked".into());
         }
         let listed = match self.remote.list_under(a) {
@@ -561,7 +561,7 @@ impl<R: Remote> Engine<R> {
             crate::debug::log(|| format!("folder delete {d} not used: {why}"));
             false
         };
-        if excluded(d, &self.excluded) || under_symlink(&self.root, d) {
+        if self.scope().skips(d) || under_symlink(&self.root, d) {
             return no("unchecked, or behind a link".into());
         }
         // Gone from the disk, empty folders included: a new local file or folder there is not ours to purge.
@@ -704,7 +704,7 @@ impl<R: Remote> Engine<R> {
             crate::debug::log(|| format!("folder move {a} -> {b} not used: {why}"));
             false
         };
-        if excluded(a, &self.excluded) || excluded(b, &self.excluded) {
+        if self.scope().skips(a) || self.scope().skips(b) {
             return no("a folder is unchecked".into());
         }
         // Every synced file of the old folder is in the group (each of them has a row), so nothing else is moved.

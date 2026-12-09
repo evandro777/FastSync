@@ -64,10 +64,15 @@ fn conflicts_are_problems_too() {
 /// A `stopped` row's text: which guard rule tripped (the row's path holds its code: "share" or "folder:<dir>"), then
 /// the raw line. Rows written before the code existed have no path and show the raw line alone.
 fn stop_text(tr: &Tr, e: &LogEntry) -> String {
-    let why = match (e.path.as_str(), e.path.strip_prefix("folder:")) {
-        ("share", _) => tr.invoke_log_stop_share(),
-        ("cap", _) => tr.invoke_log_stop_cap(),
-        (_, Some(dir)) => tr.invoke_log_stop_folder(dir.into()),
+    let why = match (
+        e.path.as_str(),
+        e.path.strip_prefix("folder:"),
+        e.path.strip_prefix("include:"),
+    ) {
+        ("share", ..) => tr.invoke_log_stop_share(),
+        ("cap", ..) => tr.invoke_log_stop_cap(),
+        (_, Some(dir), _) => tr.invoke_log_stop_folder(dir.into()),
+        (_, _, Some(dir)) => tr.invoke_log_stop_include(dir.into()),
         _ => return e.msg.clone(),
     };
     format!("{why}\n{}", e.msg)

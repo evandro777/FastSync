@@ -14,10 +14,32 @@ pub(crate) struct Picker {
     pub(crate) local: String,
     /// A new account (saved paused until the picker's Save) rather than an edit.
     pub(crate) adding: bool,
+    /// Exclude mode: the unchecked folders.
     pub(crate) excluded: Vec<String>,
+    /// Include mode (`include_only`): the checked folders, and nothing else syncs.
+    pub(crate) include_only: bool,
+    pub(crate) included: Vec<String>,
     pub(crate) download_only: bool,
     /// Flat: the children of an expanded row follow it.
     pub(crate) rows: Vec<PickRow>,
+}
+
+/// The folder choice an account is saved with. "All folders" is Exclude mode with nothing unchecked.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Choice {
+    pub(crate) include_only: bool,
+    pub(crate) included: Vec<String>,
+    pub(crate) excluded: Vec<String>,
+}
+
+impl Picker {
+    pub(crate) fn choice(&self) -> Choice {
+        Choice {
+            include_only: self.include_only,
+            included: self.included.clone(),
+            excluded: self.excluded.clone(),
+        }
+    }
 }
 
 pub(crate) struct PickRow {
@@ -54,23 +76,54 @@ pub(crate) fn under_unchecked(path: &str, list: &[String]) -> bool {
     path.rsplit_once('/').is_some_and(|(parent, _)| excluded(parent, list))
 }
 
+/// `(checked, enabled)` of a folder. Exclude mode: checked unless it is, or sits in, an unchecked folder, and locked
+/// under one. Include mode: checked when it is, or sits in, a ticked folder, and locked under one (a folder is ticked
+/// whole; to leave a subfolder out, tick the others instead). A parent of a ticked folder shows unchecked.
+pub(crate) fn pick_state(p: &Picker, path: &str) -> (bool, bool) {
+    if p.include_only {
+        let under = p.included.iter().any(|i| path != i && is_within(path, i));
+        (p.included.iter().any(|i| is_within(path, i)), !under)
+    } else {
+        (!excluded(path, &p.excluded), !under_unchecked(path, &p.excluded))
+    }
+}
+
+/// A click on a row of the picker. Nothing for a locked row.
+pub(crate) fn toggle_row(p: &mut Picker, path: &str) {
+    let (checked, enabled) = pick_state(p, path);
+    if !enabled {
+        return;
+    }
+    if p.include_only {
+        p.included = toggle_included(&p.included, path, !checked);
+    } else {
+        p.excluded = toggle_excluded(&p.excluded, path, !checked);
+    }
+}
+
 /// Pushes the picker's rows to the window. UI thread only; the picker's borrow ends before Slint reads the model.
 pub(crate) fn show_picker(ui: &Main) {
-    let rows: Vec<FolderRow> = PICKER.with_borrow(|p| {
-        p.rows
+    let (include, rows): (bool, Vec<FolderRow>) = PICKER.with_borrow(|p| {
+        let rows = p
+            .rows
             .iter()
-            .map(|r| FolderRow {
-                path: r.path.as_str().into(),
-                name: r.path.rsplit('/').next().unwrap_or(&r.path).into(),
-                depth: r.depth,
-                checked: !excluded(&r.path, &p.excluded),
-                enabled: !under_unchecked(&r.path, &p.excluded),
-                expanded: r.expanded,
-                loading: r.loading,
-                has_children: r.has_children,
+            .map(|r| {
+                let (checked, enabled) = pick_state(p, &r.path);
+                FolderRow {
+                    path: r.path.as_str().into(),
+                    name: r.path.rsplit('/').next().unwrap_or(&r.path).into(),
+                    depth: r.depth,
+                    checked,
+                    enabled,
+                    expanded: r.expanded,
+                    loading: r.loading,
+                    has_children: r.has_children,
+                }
             })
-            .collect()
+            .collect();
+        (p.include_only, rows)
     });
+    ui.set_folders_include(include);
     ui.set_folders(ModelRc::new(VecModel::from(rows)));
 }
 
@@ -121,7 +174,7 @@ pub(crate) fn apply_folders(
     id: &str,
     local: &str,
     adding: bool,
-    excluded: Vec<String>,
+    choice: Choice,
     download_only: bool,
     ui: slint::Weak<Main>,
 ) -> bool {
@@ -129,7 +182,9 @@ pub(crate) fn apply_folders(
         return true;
     };
     let local_changed = old.local != local;
-    if !adding && !local_changed && old.excluded == excluded && old.download_only == download_only {
+    let same_choice =
+        old.include_only == choice.include_only && old.included == choice.included && old.excluded == choice.excluded;
+    if !adding && !local_changed && same_choice && old.download_only == download_only {
         return true;
     }
     // A cloud folder mounted read-write must not outlive a switch to download only, nor the reverse.
@@ -157,7 +212,7 @@ pub(crate) fn apply_folders(
             return true;
         };
         a.local = local.to_string();
-        a.excluded = excluded;
+        (a.include_only, a.included, a.excluded) = (choice.include_only, choice.included, choice.excluded);
         a.download_only = download_only;
         if adding {
             a.paused = false;
@@ -173,4 +228,56 @@ pub(crate) fn apply_folders(
     }
     start_account(&acct, ui);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picker(include_only: bool, included: &[&str], excluded: &[&str]) -> Picker {
+        Picker {
+            include_only,
+            included: included.iter().map(|s| s.to_string()).collect(),
+            excluded: excluded.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn include_mode_checks_what_is_in_a_ticked_folder_and_locks_what_is_under_it() {
+        let p = picker(true, &["Photos/2024"], &["Stale"]);
+        assert_eq!(pick_state(&p, "Photos/2024"), (true, true));
+        assert_eq!(pick_state(&p, "Photos/2024/raw"), (true, false), "ticked whole: locked");
+        assert_eq!(
+            pick_state(&p, "Photos"),
+            (false, true),
+            "a parent of a ticked folder is not ticked"
+        );
+        assert_eq!(
+            pick_state(&p, "Stale"),
+            (false, true),
+            "the unchecked list means nothing here"
+        );
+    }
+
+    #[test]
+    fn clicking_in_either_mode_changes_only_that_modes_list() {
+        let mut p = picker(true, &["Photos/2024"], &["Old"]);
+        toggle_row(&mut p, "Photos");
+        assert_eq!(
+            p.included,
+            ["Photos"],
+            "ticking a parent takes in what was ticked under it"
+        );
+        toggle_row(&mut p, "Photos/2024");
+        assert_eq!(p.included, ["Photos"], "a folder under a ticked one is locked");
+        toggle_row(&mut p, "Photos");
+        assert!(p.included.is_empty() && p.excluded == ["Old"]);
+        let mut p = picker(false, &["Kept"], &[]);
+        toggle_row(&mut p, "Docs");
+        assert_eq!(p.excluded, ["Docs"]);
+        assert_eq!(pick_state(&p, "Docs"), (false, true));
+        assert_eq!(pick_state(&p, "Docs/a"), (false, false));
+        assert_eq!(p.included, ["Kept"], "the other mode's list is kept for a switch back");
+    }
 }

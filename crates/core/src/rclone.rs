@@ -400,7 +400,7 @@ impl Rclone {
     /// `exclude`: rclone filter rules (`/Folder/**`) for what must not be listed at all.
     pub fn list(&self, fs: &str, remote: &str, exclude: &[String], recurse: bool) -> Result<Vec<Item>> {
         let method = "operations/list";
-        let body = json!({"fs": fs, "remote": remote, "opt": {"recurse": recurse, "noMimeType": true, "showHash": true}, "_filter": {"ExcludeRule": exclude}});
+        let body = json!({"fs": fs, "remote": remote, "opt": {"recurse": recurse, "noMimeType": true, "showHash": true}, "_filter": filter_json(exclude)});
         let mut resp = self.send(method, &body)?;
         if !resp.status().is_success() {
             let v: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
@@ -423,7 +423,7 @@ impl Rclone {
     pub fn list_dirs(&self, fs: &str, remote: &str, exclude: &[String]) -> Result<Vec<String>> {
         let v = self.call(
             "operations/list",
-            json!({"fs": fs, "remote": remote, "opt": {"dirsOnly": true, "noMimeType": true}, "_filter": {"ExcludeRule": exclude}}),
+            json!({"fs": fs, "remote": remote, "opt": {"dirsOnly": true, "noMimeType": true}, "_filter": filter_json(exclude)}),
         )?;
         let mut dirs: Vec<String> = v["list"].as_array().map_or_else(Vec::new, |a| {
             a.iter()
@@ -882,6 +882,32 @@ pub fn exclusions(kind: &str) -> Vec<String> {
     }
 }
 
+/// The `_filter` of a listing. A rule that starts with `+ ` or `- ` is a raw filter rule, kept in order (Include mode:
+/// the closing `- **` must come after the `+` rules); any other is an exclude pattern, as before.
+fn filter_json(rules: &[String]) -> Value {
+    let (raw, plain): (Vec<&String>, Vec<&String>) =
+        rules.iter().partition(|r| r.starts_with("+ ") || r.starts_with("- "));
+    json!({"FilterRule": raw, "ExcludeRule": plain})
+}
+
+const GLOB: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
+
+/// The listing filter of the folder choice: Include mode (`only`) lists nothing but the ticked folders, and rclone
+/// still walks their parents. A ticked name with a glob character, or an empty list, gives no include filter at all
+/// (the engine skips what is out of scope by itself): a rule that matched too little would hide ticked files, which
+/// reads as deleted in the cloud. Otherwise `exclude_rules`.
+pub fn scope_rules(kind: &str, unchecked: &[String], only: Option<&[String]>) -> Vec<String> {
+    let Some(only) = only.filter(|o| !o.is_empty() && !o.iter().any(|p| p.contains(GLOB))) else {
+        return exclude_rules(kind, unchecked);
+    };
+    let mut rules: Vec<String> = exclusions(kind).into_iter().map(|r| format!("- {r}")).collect();
+    rules.extend(only.iter().map(|p| format!("+ /{p}/**")));
+    // The rules file stays visible, as it stays in scope (`Scope::skips`): hidden, it would read as deleted.
+    rules.push(format!("+ /{}", crate::ignore::RULES));
+    rules.push("- **".into());
+    rules
+}
+
 /// `exclusions` plus the unchecked folders, so a big excluded tree is not even listed. A name with a glob character
 /// is left out: the rule would also hide a sibling (`a[1]` matches `a1`), which looks like a remote delete. The engine
 /// skips unchecked folders by itself, so those are only listed, not synced.
@@ -890,7 +916,7 @@ pub fn exclude_rules(kind: &str, unchecked: &[String]) -> Vec<String> {
     rules.extend(
         unchecked
             .iter()
-            .filter(|p| !p.contains(['*', '?', '[', ']', '{', '}', '\\']))
+            .filter(|p| !p.contains(GLOB))
             .map(|p| format!("/{p}/**")),
     );
     rules

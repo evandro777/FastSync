@@ -1,6 +1,6 @@
 use fastsync_core::{
     accounts::{self, Account},
-    engine::{self, empty_trash, excluded, purge_trash, toggle_excluded, trash_usage},
+    engine::{self, empty_trash, excluded, is_within, purge_trash, toggle_excluded, toggle_included, trash_usage},
     rclone::{self, Rclone, exclusions, is_embedded_client},
     runner::{self, Runner, Status},
     settings::{MAX_TRASH_DAYS, MAX_WALK_MINUTES, Settings},
@@ -541,12 +541,18 @@ fn main() {
                 else {
                     return;
                 };
-                if under_unchecked(&path, &p.excluded) {
-                    return;
-                }
-                let checked = !excluded(&path, &p.excluded);
-                p.excluded = toggle_excluded(&p.excluded, &path, !checked);
+                toggle_row(p, &path);
             });
+            show_picker(&ui);
+        }
+    });
+    // Include or Exclude: each keeps its own list, so a switch back finds the ticks as they were.
+    ui.on_folders_mode_changed({
+        let weak = ui.as_weak();
+        move |include| {
+            let Some(ui) = weak.upgrade() else { return };
+            PICKER.with_borrow_mut(|p| p.include_only = include);
+            ui.set_folders_error("".into());
             show_picker(&ui);
         }
     });
@@ -624,20 +630,18 @@ fn main() {
             if ui.get_folders_busy() {
                 return;
             }
-            let (id, local, adding, excluded, download_only) = PICKER.with_borrow(|p| {
-                (
-                    p.id.clone(),
-                    p.local.clone(),
-                    p.adding,
-                    p.excluded.clone(),
-                    p.download_only,
-                )
-            });
+            let (id, local, adding, choice, download_only) =
+                PICKER.with_borrow(|p| (p.id.clone(), p.local.clone(), p.adding, p.choice(), p.download_only));
+            // Nothing ticked in Include mode would trash every local copy at the next run.
+            if choice.include_only && choice.included.is_empty() {
+                ui.set_folders_error(ui.global::<Tr>().invoke_error_tick_one());
+                return;
+            }
             ui.set_folders_error("".into());
             ui.set_folders_busy(true);
             let weak = ui.as_weak();
             std::thread::spawn(move || {
-                let saved = apply_folders(&id, &local, adding, excluded, download_only, weak.clone());
+                let saved = apply_folders(&id, &local, adding, choice, download_only, weak.clone());
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_folders_busy(false);
                     if saved {
@@ -1012,13 +1016,18 @@ fn main() {
             fixtures::folders(&ui, fixtures::mode().unwrap_or(2));
             ui.set_folders_open(true);
         }
+        Ok("folders-include") => {
+            fixtures::folders(&ui, fixtures::mode().unwrap_or(2));
+            ui.set_folders_include(true);
+            ui.set_folders_open(true);
+        }
         Ok("missing") => ui.set_rclone_missing(true),
         Ok("share") => fixtures::share(&ui, fixtures::mode().unwrap_or(1)),
         Ok("log") => activity::fixture(&ui, fixtures::mode().unwrap_or(2)),
         Ok("main") | Err(_) => {}
         Ok(p) => {
             panic!(
-                "FASTSYNC_PAGE={p} is not main, add, add-own, add-online, edit-online, remove-online, add-flatpak, add-mega, edit, edit-mega, folders, missing, remove, share, log, settings or about"
+                "FASTSYNC_PAGE={p} is not main, add, add-own, add-online, edit-online, remove-online, add-flatpak, add-mega, edit, edit-mega, folders, folders-include, missing, remove, share, log, settings or about"
             )
         }
     }

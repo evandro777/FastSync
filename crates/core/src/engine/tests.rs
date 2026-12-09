@@ -7,7 +7,7 @@ impl DirRemote {
     /// Every file and folder under `base`, as paths below `prefix` (`""` = the cloud's root).
     fn all(&self, base: &Path, prefix: &str) -> Vec<Item> {
         let join = |p: String| if prefix.is_empty() { p } else { format!("{prefix}/{p}") };
-        let (files, dirs, _) = scan(base, &[], &Rules::default());
+        let (files, dirs, _) = scan(base, Scope::default(), &Rules::default());
         let dirs = dirs.into_iter().map(|p| Item {
             path: join(p),
             size: 0,
@@ -3576,7 +3576,7 @@ fn a_name_that_is_not_valid_text_is_reported_not_silently_skipped() {
     let f = Fixture::new("badname");
     write(f.local("ok.txt"), "x", 10);
     fs::write(f.engine.root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "y").unwrap();
-    let (files, _, bad) = scan(&f.engine.root, &[], &Rules::default());
+    let (files, _, bad) = scan(&f.engine.root, Scope::default(), &Rules::default());
     assert!(files.contains_key("ok.txt") && files.len() == 1);
     assert_eq!(bad.len(), 1, "{bad:?}");
     assert!(bad[0].starts_with("caf"));
@@ -4132,6 +4132,142 @@ fn unchecked_folders_are_neither_uploaded_nor_downloaded_and_come_back_when_chec
 }
 
 #[test]
+fn scope_tells_files_from_the_parents_of_a_ticked_folder() {
+    let only = ["Photos/2024".to_string(), "Work".to_string()];
+    let s = Scope {
+        except: &[],
+        only: Some(&only),
+    };
+    assert!(!s.skips("Work/a.txt") && !s.skips("Photos/2024/x/y.jpg") && !s.skips("Work"));
+    assert!(s.skips("Photos") && s.skips("Photos/readme.txt") && s.skips("Photos/2023/a.jpg") && s.skips("top.txt"));
+    assert!(!s.skips(RULES), "the rules file keeps travelling");
+    // A parent is entered (and made on the other side), but its own files are out.
+    assert!(!s.skips_dir("Photos") && !s.skips_dir("Photos/2024/x") && !s.skips_dir("Work/sub"));
+    assert!(s.skips_dir("Photos/2023") && s.skips_dir("Other"));
+    // With nothing set, nothing is skipped; an unchecked folder is skipped whole.
+    assert!(!Scope::default().skips("a/b") && !Scope::default().skips_dir("a"));
+    let off = ["x".to_string()];
+    let s = Scope {
+        except: &off,
+        only: None,
+    };
+    assert!(s.skips("x/a") && s.skips_dir("x") && !s.skips("y"));
+}
+
+#[test]
+fn ticking_in_include_mode_adds_the_folder_and_drops_what_is_under_it() {
+    let list = vec!["Photos/2024".to_string(), "Work".to_string()];
+    assert_eq!(toggle_included(&list, "Photos", true), ["Work", "Photos"]);
+    assert_eq!(toggle_included(&list, "Work", false), ["Photos/2024"]);
+    assert_eq!(toggle_included(&list, "Docs", true), ["Photos/2024", "Work", "Docs"]);
+}
+
+#[test]
+fn include_mode_syncs_only_the_ticked_folders_and_ignores_new_ones_on_both_sides() {
+    let mut f = Fixture::new("include");
+    f.engine.only = Some(vec!["Photos/2024".into(), "Work".into()]);
+    write(f.remote("Photos/2024/a.jpg"), "a", 100);
+    write(f.remote("Photos/2023/old.jpg"), "o", 100);
+    write(f.remote("Photos/readme.txt"), "r", 100);
+    write(f.remote("top.txt"), "t", 100);
+    write(f.remote("Work/w.txt"), "w", 100);
+    write(f.remote(RULES), "*.tmp\n", 100);
+    write(f.local("Mine/new.txt"), "m", 100);
+    write(f.local("Photos/local-only.txt"), "p", 100);
+    let r = f.engine.full_scan();
+    assert!(r.errors.is_empty() && r.aborted.is_none(), "{r:?}");
+    assert!(f.local("Photos/2024/a.jpg").exists() && f.local("Work/w.txt").exists());
+    assert!(f.local(RULES).exists(), "the rules file is always in scope");
+    for out in ["Photos/2023/old.jpg", "Photos/readme.txt", "top.txt"] {
+        assert!(!f.local(out).exists(), "{out} is out of scope");
+    }
+    assert!(!f.remote("Mine/new.txt").exists(), "a new local folder is not uploaded");
+    assert!(
+        !f.remote("Photos/local-only.txt").exists(),
+        "a file in a parent is not uploaded"
+    );
+    // A new cloud folder next to the ticked ones stays in the cloud, and a later run keeps it that way.
+    write(f.remote("Fresh/f.txt"), "f", 100);
+    write(f.remote("Work/more.txt"), "m", 100);
+    f.engine.full_scan();
+    assert!(!f.local("Fresh/f.txt").exists() && f.local("Work/more.txt").exists());
+    assert!(
+        f.engine
+            .local_changes()
+            .iter()
+            .all(|p| !p.starts_with("Mine") && !p.starts_with("Fresh"))
+    );
+}
+
+#[test]
+fn switching_to_include_trashes_the_local_copy_of_what_is_now_out_and_keeps_the_cloud_one() {
+    let mut f = Fixture::new("include-switch");
+    write(f.local("keep/k.txt"), "k", 100);
+    write(f.local("drop/d.txt"), "d", 100);
+    f.engine.full_scan();
+    f.engine.only = Some(vec!["keep".into()]);
+    let r = f.engine.full_scan();
+    assert!(r.errors.is_empty() && r.aborted.is_none(), "{r:?}");
+    assert!(f.local("keep/k.txt").exists() && !f.local("drop/d.txt").exists());
+    assert!(f.remote("drop/d.txt").exists(), "the cloud copy is never deleted");
+    assert_eq!(f.engine.db.base("drop/d.txt").unwrap(), None);
+}
+
+#[test]
+fn a_ticked_folder_renamed_here_stops_the_run_instead_of_deleting_its_cloud_copy() {
+    let mut f = Fixture::new("include-rename-local");
+    f.engine.only = Some(vec!["Work".into(), "Keep".into()]);
+    for n in ["a", "b", "c"] {
+        write(f.local(&format!("Work/{n}.txt")), n, 100);
+    }
+    // Enough other files that neither the share rule nor the folder rule is what stops the run.
+    for n in 0..12 {
+        write(f.local(&format!("Keep/{n}.txt")), "k", 100);
+    }
+    f.engine.full_scan();
+    fs::rename(f.local("Work"), f.local("Job")).unwrap();
+    let r = f.engine.full_scan();
+    assert!(
+        r.aborted.is_some(),
+        "a rename of a ticked folder must not delete the cloud copy: {r:?}"
+    );
+    assert!(f.remote("Work/a.txt").exists());
+}
+
+#[test]
+fn a_ticked_folder_renamed_in_the_cloud_stops_the_run_instead_of_trashing_the_local_copy() {
+    let mut f = Fixture::new("include-rename-cloud");
+    f.engine.only = Some(vec!["Work".into(), "Keep".into()]);
+    for n in ["a", "b", "c"] {
+        write(f.remote(&format!("Work/{n}.txt")), n, 100);
+    }
+    // Enough other files that neither the share rule nor the folder rule is what stops the run.
+    for n in 0..12 {
+        write(f.remote(&format!("Keep/{n}.txt")), "k", 100);
+    }
+    f.engine.full_scan();
+    fs::rename(f.remote("Work"), f.remote("Job")).unwrap();
+    let r = f.engine.full_scan();
+    assert!(r.aborted.is_some(), "{r:?}");
+    assert!(f.local("Work/a.txt").exists());
+}
+
+#[test]
+fn deleting_a_parent_of_a_ticked_folder_never_purges_the_cloud_copy_of_its_other_files() {
+    let mut f = Fixture::new("include-parent");
+    f.engine.only = Some(vec!["Photos/2024".into()]);
+    write(f.remote("Photos/2024/a.jpg"), "a", 100);
+    write(f.remote("Photos/other.txt"), "o", 100);
+    f.engine.full_scan();
+    fs::remove_dir_all(f.local("Photos")).unwrap();
+    f.engine.full_scan();
+    assert!(
+        f.remote("Photos/other.txt").exists(),
+        "a file outside the ticked folder is not ours to delete"
+    );
+}
+
+#[test]
 fn ignored_files_are_neither_uploaded_nor_downloaded() {
     let mut f = Fixture::new("ignore-new");
     f.engine.ignore = Rules::parse("*.log\nbuild/");
@@ -4188,7 +4324,12 @@ fn a_walk_from_a_subfolder_applies_the_rules_and_unchecked_folders_to_root_paths
     write(f.local("d/keep.txt"), "k", 100);
     write(f.local("d/build/o.bin"), "b", 100);
     write(f.local("d/off/x.txt"), "x", 100);
-    let (files, dirs, bad) = scan_from(&f.local("d"), "d", &["d/off".to_string()], &Rules::parse("build/"));
+    let off = ["d/off".to_string()];
+    let skip = Scope {
+        except: &off,
+        only: None,
+    };
+    let (files, dirs, bad) = scan_from(&f.local("d"), "d", skip, &Rules::parse("build/"));
     assert_eq!(files.keys().collect::<Vec<_>>(), ["d/keep.txt"]);
     assert_eq!(dirs.into_iter().collect::<Vec<_>>(), Vec::<String>::new());
     assert!(bad.is_empty());
@@ -4267,7 +4408,7 @@ fn a_folder_hidden_by_a_rule_is_not_walked_but_still_handled_like_ignored_files(
     write(f.local("build/o.bin"), "l", 100);
     write(f.local("src/a.rs"), "s", 100);
     let rules = Rules::parse("build/");
-    let (files, _, _) = scan(&f.engine.root, &[], &rules);
+    let (files, _, _) = scan(&f.engine.root, Scope::default(), &rules);
     assert_eq!(files.keys().collect::<Vec<_>>(), ["src/a.rs"], "build/ is not entered");
     // Synced before the rule: the cloud copy goes, the local file stays, and the walk does not call it deleted.
     f.engine.full_scan();

@@ -292,6 +292,8 @@ pub struct Engine<R: Remote> {
     pub restore: bool,
     /// Unchecked folders (selective sync): never compared, uploaded, downloaded or deleted on either side.
     pub excluded: Vec<String>,
+    /// Include mode: `Some(ticked folders)` and only what is inside them is synced (see `Scope`).
+    pub only: Option<Vec<String>>,
     /// `rules.fastsyncignore`: matching files are never uploaded or downloaded.
     pub ignore: Rules,
     /// One-way mirror: the cloud is never written; local edits and local-only files go to the trash.
@@ -374,8 +376,50 @@ pub fn excluded(path: &str, list: &[String]) -> bool {
 }
 
 /// True when `p` is `q` or lies inside it.
-pub(crate) fn is_within(p: &str, q: &str) -> bool {
+pub fn is_within(p: &str, q: &str) -> bool {
     p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('/'))
+}
+
+/// What selective sync leaves in: `except` (unchecked folders, and the provider's own) never sync; with `only` set
+/// (Include mode) nothing syncs but what is inside a ticked folder. Files directly in a parent of a ticked folder, or
+/// in the root, are out, except `rules.fastsyncignore`, which must keep travelling between computers.
+#[derive(Clone, Copy, Default)]
+pub struct Scope<'a> {
+    pub except: &'a [String],
+    pub only: Option<&'a [String]>,
+}
+
+impl Scope<'_> {
+    /// A file, or a folder with everything in it, is not synced. Also the test for a folder move, copy or purge: one
+    /// that is not wholly in scope (a parent of a ticked folder) must not be touched as a whole.
+    pub fn skips(&self, path: &str) -> bool {
+        excluded(path, self.except)
+            || (path != RULES && self.only.is_some_and(|inc| !inc.iter().any(|i| is_within(path, i))))
+    }
+
+    /// A folder is not entered or synced as a folder. Unlike `skips`, the parents of a ticked folder stay: they are
+    /// walked, and made on the other side, so the ticked folder has somewhere to live.
+    pub fn skips_dir(&self, dir: &str) -> bool {
+        excluded(dir, self.except)
+            || self
+                .only
+                .is_some_and(|inc| !inc.iter().any(|i| is_within(dir, i) || is_within(i, dir)))
+    }
+}
+
+/// The ticked folders after the user ticks or unticks `path` in Include mode. Ticking a folder makes the entries under
+/// it redundant; unticking removes it (a folder under a ticked one cannot be unticked on its own: the picker disables
+/// it, as it does under an unchecked folder in Exclude mode).
+pub fn toggle_included(list: &[String], path: &str, checked: bool) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .iter()
+        .filter(|e| *e != path && !is_within(e, path))
+        .cloned()
+        .collect();
+    if checked {
+        out.push(path.to_string());
+    }
+    out
 }
 
 /// The unchecked folders after the user ticks or unticks `path`. Unticking a folder makes its own entries redundant.
@@ -634,7 +678,7 @@ fn lookup<R: Remote>(
 /// It returns the files, the folders it entered (every one that is not unchecked or hidden by the rules, empty or
 /// not) and the unreadable places. A folder missing from the result is "not looked at" as much as "not there":
 /// callers judge it with the same filters as for files.
-pub fn scan(root: &Path, skip: &[String], ignore: &Rules) -> (HashMap<String, Sig>, BTreeSet<String>, Vec<String>) {
+pub fn scan(root: &Path, skip: Scope, ignore: &Rules) -> (HashMap<String, Sig>, BTreeSet<String>, Vec<String>) {
     scan_from(root, "", skip, ignore)
 }
 
@@ -643,11 +687,11 @@ pub fn scan(root: &Path, skip: &[String], ignore: &Rules) -> (HashMap<String, Si
 fn scan_from(
     dir: &Path,
     prefix: &str,
-    skip: &[String],
+    skip: Scope,
     ignore: &Rules,
 ) -> (HashMap<String, Sig>, BTreeSet<String>, Vec<String>) {
     type Out<'a> = (&'a mut HashMap<String, Sig>, &'a mut BTreeSet<String>);
-    fn go(dir: &Path, prefix: &str, (skip, ignore): (&[String], &Rules), (out, dirs): Out, bad: &mut Vec<String>) {
+    fn go(dir: &Path, prefix: &str, (skip, ignore): (Scope, &Rules), (out, dirs): Out, bad: &mut Vec<String>) {
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(_) => {
@@ -685,11 +729,11 @@ fn scan_from(
                 continue;
             };
             if m.is_dir() {
-                if !excluded(&rel, skip) && !ignore.matches_dir(&rel) {
+                if !skip.skips_dir(&rel) && !ignore.matches_dir(&rel) {
                     dirs.insert(rel.clone());
                     go(&e.path(), &rel, (skip, ignore), (&mut *out, &mut *dirs), bad);
                 }
-            } else if m.is_file() && !excluded(&rel, skip) {
+            } else if m.is_file() && !skip.skips(&rel) {
                 out.insert(rel, sig_of(&m));
             }
         }
@@ -741,6 +785,7 @@ impl<R: Remote> Engine<R> {
             confirmed_paths: None,
             restore: false,
             excluded: Vec::new(),
+            only: None,
             ignore: Rules::default(),
             download_only: false,
             case_blind: true,
@@ -765,6 +810,13 @@ impl<R: Remote> Engine<R> {
     }
 
     /// An ignored path nobody synced before costs nothing: no stat, no transfer.
+    pub fn scope(&self) -> Scope<'_> {
+        Scope {
+            except: &self.excluded,
+            only: self.only.as_deref(),
+        }
+    }
+
     fn skippable(&self, path: &str) -> bool {
         self.ignore.matches(path) && self.db.base(path).ok().flatten().is_none()
     }
@@ -773,7 +825,7 @@ impl<R: Remote> Engine<R> {
     /// the cloud copy stays and nothing is ever deleted remotely. A file edited since the last sync stays where it is.
     fn drop_excluded(&mut self, report: &mut Report) {
         for (path, base) in self.db.all().unwrap_or_default() {
-            if !excluded(&path, &self.excluded) {
+            if !self.scope().skips(&path) {
                 continue;
             }
             let untouched =
@@ -797,7 +849,7 @@ impl<R: Remote> Engine<R> {
             .all_dir_rows()
             .unwrap_or_default()
             .into_iter()
-            .filter(|d| excluded(d, &self.excluded))
+            .filter(|d| self.scope().skips_dir(d))
             .collect();
         gone.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
         for dir in gone {
@@ -870,14 +922,14 @@ impl<R: Remote> Engine<R> {
                 cloud_dirs.insert(i.path);
                 continue;
             }
-            if !safe_rel(&i.path) || excluded(&i.path, &self.excluded) {
+            if !safe_rel(&i.path) || self.scope().skips(&i.path) {
                 continue;
             }
             if let Some(prev) = remote.insert(i.path.clone(), i) {
                 duplicate.insert(prev.path);
             }
         }
-        let (local, local_dirs, bad) = scan(&self.root, &self.excluded, &self.ignore);
+        let (local, local_dirs, bad) = scan(&self.root, self.scope(), &self.ignore);
         if self.cancelled() {
             self.set_progress(Progress::default());
             report.cancelled = true;
@@ -991,7 +1043,7 @@ impl<R: Remote> Engine<R> {
         let mut out = Vec::new();
         let mut seen: Vec<DirWork> = Vec::new();
         for p in cands {
-            if !safe_rel(&p) || excluded(&p, &self.excluded) || blocked(&p, bad) {
+            if !safe_rel(&p) || self.scope().skips_dir(&p) || blocked(&p, bad) {
                 continue;
             }
             if self.ignore.matches_dir(&p) {
@@ -1062,7 +1114,7 @@ impl<R: Remote> Engine<R> {
         top.into_iter()
             .filter(|d| {
                 safe_rel(d)
-                    && !excluded(d, &self.excluded)
+                    && !self.scope().skips_dir(d)
                     && !under_symlink(&self.root, d)
                     && !self.ignore.matches_dir(d)
             })
@@ -1130,7 +1182,7 @@ impl<R: Remote> Engine<R> {
                     if !self.ignore.matches_dir(p) {
                         // Walked with the prefix `p`, so the unchecked folders and the rules hide whole folders
                         // (a `node_modules/` of 200k files copied in is not read); `skippable` still filters files.
-                        let (files, dirs, unreadable) = scan_from(&abs, p, &self.excluded, &self.ignore);
+                        let (files, dirs, unreadable) = scan_from(&abs, p, self.scope(), &self.ignore);
                         dir_cands.insert(p.clone());
                         dir_cands.extend(dirs);
                         all.extend(files.into_keys());
@@ -1199,7 +1251,7 @@ impl<R: Remote> Engine<R> {
             }
         }
         all.extend(listed.keys().cloned());
-        all.retain(|p| !excluded(p, &self.excluded) && !self.skippable(p) && !blocked(p, &bad));
+        all.retain(|p| !self.scope().skips(p) && !self.skippable(p) && !blocked(p, &bad));
         let mut all: Vec<String> = all.into_iter().collect();
         // The name check `full_scan` makes over the whole tree, for these paths and their namesakes on disk or in a
         // folder listing: a watcher event for `report.txt` next to a synced `Report.txt` must not reach the cloud, where
@@ -1332,7 +1384,7 @@ impl<R: Remote> Engine<R> {
             .filter(|p| {
                 !covered(p)
                     && safe_rel(p)
-                    && !excluded(p, &self.excluded)
+                    && !self.scope().skips_dir(p)
                     && !self.ignore.matches_dir(p)
                     && !blocked(p, &bad)
                     && self.local_dir(p).is_some()
@@ -1457,7 +1509,7 @@ impl<R: Remote> Engine<R> {
 
     /// Paths that changed locally since the DB was written: how edits made while the app was closed are found.
     pub fn local_changes(&self) -> Vec<String> {
-        let (mut local, local_dirs, bad) = scan(&self.root, &self.excluded, &self.ignore);
+        let (mut local, local_dirs, bad) = scan(&self.root, self.scope(), &self.ignore);
         local.retain(|p, _| !self.skippable(p));
         // A map, not a scan per file: this runs every couple of minutes on trees of 100k files.
         let known: HashMap<String, Base> = self
@@ -1466,7 +1518,7 @@ impl<R: Remote> Engine<R> {
             .unwrap_or_default()
             .into_iter()
             // Not walked any more, so not "missing": a file under a hidden folder was never edited or deleted here.
-            .filter(|(p, _)| !excluded(p, &self.excluded) && !self.ignore.matches(p))
+            .filter(|(p, _)| !self.scope().skips(p) && !self.ignore.matches(p))
             .collect();
         let mut out: BTreeSet<String> = local
             .iter()
@@ -1482,7 +1534,7 @@ impl<R: Remote> Engine<R> {
         let rows: HashSet<String> = self.db.all_dir_rows().unwrap_or_default().into_iter().collect();
         let mut dirs: Vec<String> = local_dirs.iter().filter(|d| !rows.contains(*d)).cloned().collect();
         dirs.extend(rows.into_iter().filter(|d| {
-            !local_dirs.contains(d) && !excluded(d, &self.excluded) && !self.ignore.matches_dir(d) && !blocked(d, &bad)
+            !local_dirs.contains(d) && !self.scope().skips_dir(d) && !self.ignore.matches_dir(d) && !blocked(d, &bad)
         }));
         if let Ok(mut seen) = self.dir_reported.lock() {
             let now = std::time::Instant::now();
@@ -1659,6 +1711,10 @@ impl<R: Remote> Engine<R> {
                 } else {
                     self.folder_wiped(&plan, confirmed.as_ref())
                         .map(|d| format!("folder:{d}"))
+                        .or_else(|| {
+                            self.include_vanished(&plan, confirmed.as_ref())
+                                .map(|d| format!("include:{d}"))
+                        })
                 }
             }
         };
@@ -1961,6 +2017,40 @@ impl<R: Remote> Engine<R> {
                 return Some(d.to_string());
             }
             gone_in_cloud.push(d);
+        }
+        None
+    }
+
+    /// Include mode: a ticked folder that is gone from one side (renamed or deleted) while the plan deletes files of it
+    /// on the other. The list is by path, so a rename makes the old name vanish while it is still ticked and the new
+    /// name is out of scope: the plan would delete the whole copy on the other side and sync nothing in its place.
+    /// Held like a wiped folder; "Delete them" is the user's word that it is a delete. A folder missing in the cloud is
+    /// confirmed with `Remote::stat`: an error or an answer keeps it judged.
+    fn include_vanished(
+        &self,
+        plan: &[(Work, Action, Option<Base>)],
+        confirmed: Option<&HashSet<String>>,
+    ) -> Option<String> {
+        let only = self.only.as_deref()?;
+        for inc in only {
+            let deletes = |side: Action| {
+                plan.iter().any(|(w, a, _)| {
+                    *a == side && is_within(&w.path, inc) && confirmed.is_none_or(|ok| !ok.contains(&w.path))
+                })
+            };
+            let gone_here = fs::symlink_metadata(self.root.join(inc)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+            if gone_here && deletes(Action::DeleteRemote) {
+                return Some(inc.clone());
+            }
+            if deletes(Action::DeleteLocal) {
+                // `run` sees the cancel right after and drops the plan, so answering "no stop" here is harmless.
+                if self.cancelled() {
+                    return None;
+                }
+                if !matches!(self.remote.stat(inc), Ok(Some(_))) {
+                    return Some(inc.clone());
+                }
+            }
         }
         None
     }

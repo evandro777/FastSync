@@ -20,7 +20,7 @@ use crate::{
     delta::{self, Change, Poll},
     engine::{Engine, Phase, Progress, Remote, Report, ignored},
     ignore::{RULES, Rules},
-    rclone::{Rclone, RcloneRemote, exclude_rules, now_secs},
+    rclone::{Rclone, RcloneRemote, now_secs, scope_rules},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -592,12 +592,18 @@ fn spawn_with_feed<R: Remote + 'static>(
     }
 }
 
+/// What the cloud listings leave out for this account: the provider's own exclusions and its folder choice.
+fn listing_rules(acct: &Account) -> Vec<String> {
+    let (except, only) = acct.scope();
+    scope_rules(&acct.kind, &except, only.as_deref())
+}
+
 /// The cloud of a real account: rclone's remote named by the account id.
 fn rclone_remote(acct: &Account, rc: &Arc<Rclone>) -> RcloneRemote {
     let mut r = RcloneRemote::new(
         rc.clone(),
         format!("{}:", acct.id),
-        exclude_rules(&acct.kind, &acct.excluded),
+        listing_rules(acct),
         acct.kind == "dropbox",
     );
     // No feed to say what changed (MEGA): a kept folder is trusted only briefly.
@@ -701,7 +707,7 @@ fn open_db(id: &str) -> Result<Db, String> {
 
 /// What the account's settings and provider say about the engine.
 fn configure<R: Remote>(engine: &mut Engine<R>, acct: &Account) {
-    engine.excluded = acct.excluded.clone();
+    (engine.excluded, engine.only) = acct.scope();
     // The vault is kept out of full listings by a filter; the feed's folder listings have none (see `list_under`).
     if acct.kind == "onedrive" {
         engine.excluded.push("Personal Vault".into());
@@ -755,12 +761,7 @@ fn sync_once(
     }
     // `dropbox: false`: reading a Dropbox symlink needs the login's token and a path from the cloud's root, and an
     // alias has neither. It arrives as the empty file the cloud holds.
-    let remote = RcloneRemote::new(
-        rc.clone(),
-        format!("{}:", acct.id),
-        exclude_rules(&acct.kind, &acct.excluded),
-        false,
-    );
+    let remote = RcloneRemote::new(rc.clone(), format!("{}:", acct.id), listing_rules(acct), false);
     let mut engine = Engine::new(root, remote, db);
     configure(&mut engine, acct);
     engine.cancel = cancel;
@@ -769,7 +770,7 @@ fn sync_once(
     let decision = held.as_ref().and_then(|h| h.decision);
     apply_decision(&mut engine, held.as_ref(), decision);
     let began = Instant::now();
-    let key = format!("{:?}|{rules}|{}", acct.excluded, acct.download_only);
+    let key = format!("{}|{rules}|{}", acct.scope_text(), acct.download_only);
     let (report, cause, cursor, did_full) = scan_once(&mut engine, acct, rc, &key, decision.is_some());
     if report.cancelled {
         return Ok(Status::Paused);
@@ -1004,7 +1005,7 @@ fn work<R: Remote + 'static>(
     // (This worker ends here: only a restart or saving the account starts it again.)
     let rules_text = read_rules(&root).map_err(|e| format!("{e} (fix it and restart FastSync)"))?;
     engine.ignore = Rules::parse(&rules_text);
-    let excluded_key = format!("{}\n\0\n{rules_text}", acct.excluded.join("\n"));
+    let excluded_key = format!("{}\n\0\n{rules_text}", acct.scope_text());
     let excluded_changed = engine.db.meta("excluded").ok().flatten().unwrap_or_default() != excluded_key;
     let stop = Arc::new(AtomicBool::new(false));
     // Also raised when this worker ends by a panic, or the feed's poller would keep polling the provider for good.
@@ -1095,7 +1096,7 @@ fn work<R: Remote + 'static>(
     // Only the rules file changed since the last settled scan, and the feed covers the cloud: the files it concerns are
     // looked at by path (below), no scan of everything. Needs a saved cursor, or the first `Reset` scans anyway.
     let rules_start = (excluded_changed && has_feed && !waits_cursor)
-        .then(|| rules_since_last_scan(&engine.db, &acct.excluded.join("\n"), &engine.ignore))
+        .then(|| rules_since_last_scan(&engine.db, &acct.scope_text(), &engine.ignore))
         .flatten();
     // Not yet while waiting for the first cursor: any event (the root id, a watch) would run the scan before it.
     let scan_at_start = excluded_changed && !waits_cursor && rules_start.is_none();
@@ -1498,7 +1499,7 @@ impl<R: Remote> Worker<R> {
         };
         if now != self.rules_text {
             let old = std::mem::replace(&mut self.engine.ignore, Rules::parse(&now));
-            self.excluded_key = format!("{}\n\0\n{now}", self.acct.excluded.join("\n"));
+            self.excluded_key = format!("{}\n\0\n{now}", self.acct.scope_text());
             self.rules_text = now;
             // What the change can show or hide is looked at by path; only a change that cannot be said that way (and a
             // provider without a feed, which scans every few minutes anyway) is a scan of everything.

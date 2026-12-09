@@ -6,7 +6,7 @@ use fastsync_core::{
     accounts::{self, Account},
     db::Db,
     engine::Engine,
-    rclone::{Rclone, RcloneRemote, available},
+    rclone::{Rclone, RcloneRemote, available, scope_rules},
 };
 
 #[test]
@@ -273,6 +273,62 @@ fn a_copied_folder_goes_through_rclone() {
 
 /// The listing split per top-level folder (parallel, with a count) is the same list as one recursive call: root
 /// files, nested folders and the excluded vault included, and it counts every top-level folder.
+#[test]
+fn an_include_filter_lists_only_the_ticked_trees_and_still_walks_their_parents() {
+    if !available() {
+        eprintln!("skipped: rclone not found");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fastsync-rc-include-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let remote = base.join("remote");
+    for f in [
+        "Photos/2024/x/a.jpg",
+        "Photos/2023/old.jpg",
+        "Photos/readme.txt",
+        "Work/w.txt",
+        "top.txt",
+        "rules.fastsyncignore",
+        "Personal Vault/s.txt",
+    ] {
+        fs::create_dir_all(remote.join(f).parent().unwrap()).unwrap();
+        fs::write(remote.join(f), "x").unwrap();
+    }
+    fs::write(base.join("rclone.conf"), "").unwrap();
+    let rc = Rclone::start(&base.join("rclone.conf")).expect("rclone rcd starts");
+    let fs_name = remote.to_string_lossy().to_string();
+    let files = |rules: &[String]| -> Vec<String> {
+        let mut v: Vec<String> = rc
+            .list(&fs_name, "", rules, true)
+            .unwrap()
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .map(|i| i.path)
+            .collect();
+        v.sort();
+        v
+    };
+    let only = ["Photos/2024".to_string(), "Work".to_string()];
+    let rules = scope_rules("onedrive", &[], Some(&only));
+    assert_eq!(
+        files(&rules),
+        ["Photos/2024/x/a.jpg", "Work/w.txt", "rules.fastsyncignore"],
+        "{rules:?}"
+    );
+    // A ticked name with a glob character, or nothing ticked: no include filter, the engine skips by itself.
+    let odd = ["a[1]".to_string()];
+    assert_eq!(files(&scope_rules("dropbox", &[], Some(&odd))).len(), 7);
+    assert_eq!(files(&scope_rules("dropbox", &[], Some(&[]))).len(), 7);
+    // Exclude mode is what it was.
+    let off = ["Photos".to_string()];
+    assert_eq!(
+        files(&scope_rules("dropbox", &off, None)),
+        ["Personal Vault/s.txt", "Work/w.txt", "rules.fastsyncignore", "top.txt"]
+    );
+    drop(rc);
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn a_listing_split_by_folder_equals_the_recursive_one() {
     if !available() {

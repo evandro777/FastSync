@@ -21,6 +21,11 @@ pub struct Account {
     pub paused: bool,
     /// Folders (relative to the synced folder, `/` separated) the user unchecked: neither side is synced for them.
     pub excluded: Vec<String>,
+    /// Include mode: only the folders in `included` sync, and a folder created later, in the cloud or here, does not.
+    /// `excluded` is then ignored (and kept, for a switch back).
+    pub include_only: bool,
+    /// The ticked folders of Include mode (relative to the synced folder, `/` separated).
+    pub included: Vec<String>,
     /// One-way: the folder mirrors the cloud, which is never changed (local edits go to the trash). Browse cloud is
     /// then read-only, which is all this means for an online-only account.
     pub download_only: bool,
@@ -41,6 +46,26 @@ impl Account {
     /// of every path and, joined, means the working directory.
     pub fn has_folder(&self) -> bool {
         !self.online_only && Path::new(&self.local).is_absolute()
+    }
+
+    /// What the account's folder choice is, for the engine: `(unchecked folders, ticked folders in Include mode)`. The
+    /// unchecked list is ignored while Include mode is on, so a stale one cannot hide folders after a switch.
+    pub fn scope(&self) -> (Vec<String>, Option<Vec<String>>) {
+        if self.include_only {
+            (Vec::new(), Some(self.included.clone()))
+        } else {
+            (self.excluded.clone(), None)
+        }
+    }
+
+    /// The text the runner's `excluded` meta key keeps for the folder choice. In Exclude mode it is the plain list, as
+    /// before Include existed, so an upgrade does not start a full scan on every account.
+    pub fn scope_text(&self) -> String {
+        if self.include_only {
+            format!("+include\n{}", self.included.join("\n"))
+        } else {
+            self.excluded.join("\n")
+        }
     }
 }
 
@@ -224,7 +249,18 @@ pub fn locate<'a>(accounts: &'a [Account], path: &Path) -> Option<(&'a Account, 
         let rel = path.strip_prefix(&a.local).ok()?;
         let rel = rel.to_str()?;
         let hidden = rel == ".fastsync" || rel.starts_with(".fastsync/");
-        if rel.is_empty() || hidden || crate::engine::excluded(rel, &a.excluded) || rel.split('/').any(|c| c == "..") {
+        let (except, only) = a.scope();
+        let scope = crate::engine::Scope {
+            except: &except,
+            only: only.as_deref(),
+        };
+        // A folder that only holds a ticked one (Include mode) is a real folder of the cloud: it has a link, its files not.
+        let out = if Path::new(&a.local).join(rel).is_dir() {
+            scope.skips_dir(rel)
+        } else {
+            scope.skips(rel)
+        };
+        if rel.is_empty() || hidden || out || rel.split('/').any(|c| c == "..") {
             return None;
         }
         Some((a, rel.to_owned()))
@@ -290,6 +326,26 @@ mod tests {
             ..Account::default()
         }];
         assert_ne!(new_id(&taken), id);
+    }
+
+    #[test]
+    fn the_include_options_default_to_off_and_the_unchecked_list_is_ignored_while_on() {
+        let s: Store = toml::from_str("[[accounts]]\nid = \"a1\"\nexcluded = [\"x\"]").unwrap();
+        let a = &s.accounts[0];
+        assert!(!a.include_only && a.included.is_empty());
+        assert_eq!(a.scope(), (vec!["x".to_string()], None));
+        assert_eq!(
+            a.scope_text(),
+            "x",
+            "the key of an Exclude account is what it always was"
+        );
+        let s: Store = toml::from_str(
+            "[[accounts]]\nid = \"a1\"\nexcluded = [\"x\"]\ninclude_only = true\nincluded = [\"a\", \"b/c\"]",
+        )
+        .unwrap();
+        let a = &s.accounts[0];
+        assert_eq!(a.scope(), (vec![], Some(vec!["a".to_string(), "b/c".to_string()])));
+        assert_eq!(a.scope_text(), "+include\na\nb/c");
     }
 
     #[test]

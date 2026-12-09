@@ -35,6 +35,7 @@ export global Tr {
     public pure function error-login(why: string) -> string { return @tr("Login failed: {}", why); }
     public pure function error-nested() -> string { return @tr("Choose a folder that is neither inside nor around this account's current folder."); }
     public pure function error-folders(why: string) -> string { return @tr("Could not list the folders: {}", why); }
+    public pure function error-tick-one() -> string { return @tr("Tick at least one folder, or go back and choose All folders."); }
     // "Browse cloud" (the mounted cloud folder).
     public pure function notify-mount-failed-title() -> string { return @tr("Could not open the cloud folder"); }
     public pure function notify-mount-inside(folder: string) -> string { return @tr("The folder {} is inside a synced folder, or holds one.", folder); }
@@ -93,6 +94,7 @@ export global Tr {
     }
     public pure function log-stop-share() -> string { return @tr("More than half of all synced files would be deleted."); }
     public pure function log-stop-cap() -> string { return @tr("More files would be deleted than you confirmed."); }
+    public pure function log-stop-include(dir: string) -> string { return @tr("The chosen folder {} is gone on one side (renamed or deleted), so its copy on the other side would be deleted. Choose the new name in Edit if it was renamed.", dir); }
     public pure function log-stop-folder(dir: string) -> string { return @tr("Every synced file in {} would be deleted. An unmounted drive looks the same, so FastSync asks first.", dir); }
     public pure function log-scan-paths(changed: int, failed: int, secs: string) -> string { return @tr("Quick check: {} changed, {} failed, {} s", changed, failed, secs); }
 }
@@ -223,6 +225,30 @@ component HintText inherits Text {
     min-height: Math.ceil(self.text.character-count / (max(root.avail, 80px) / (self.font-size * 0.58))) * self.font-size * 1.4;
 }
 
+// A disclosure row: the whole line toggles, the chevron shows the state (no Show/Hide button).
+component DisclosureRow inherits Rectangle {
+    in-out property <bool> open;
+    height: Family.control-height;
+    border-radius: Family.control-radius;
+    background: adv-touch.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+    accessible-role: button;
+    accessible-label: @tr("Advanced");
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.open = !root.open; }
+    adv-touch := TouchArea { mouse-cursor: pointer; clicked => { root.open = !root.open; } }
+    HorizontalLayout {
+        spacing: Family.gap-s;
+        Icon {
+            source: root.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+        }
+        Text { text: @tr("Advanced"); vertical-alignment: center; horizontal-stretch: 1; }
+    }
+}
+
 component SettingsDialog inherits Dialog {
     // 0 follows the system, 1 light, 2 dark (settings.theme).
     in-out property <int> color-scheme-index;
@@ -335,28 +361,7 @@ component SettingsDialog inherits Dialog {
                     avail: root.text-avail;
                 }
             }
-            // A disclosure row: the whole line toggles, the chevron shows the state (no Show/Hide button).
-            Rectangle {
-                height: Family.control-height;
-                border-radius: Family.control-radius;
-                background: adv-touch.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
-                accessible-role: button;
-                accessible-label: @tr("Advanced");
-                accessible-expandable: true;
-                accessible-expanded: root.advanced;
-                accessible-action-default => { root.advanced = !root.advanced; }
-                adv-touch := TouchArea { mouse-cursor: pointer; clicked => { root.advanced = !root.advanced; } }
-                HorizontalLayout {
-                    spacing: Family.gap-s;
-                    Icon {
-                        source: root.advanced ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                        width: 14px;
-                        height: 14px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    Text { text: @tr("Advanced"); vertical-alignment: center; horizontal-stretch: 1; }
-                }
-            }
+            DisclosureRow { open <=> root.advanced; }
             if root.advanced: VerticalLayout {
             spacing: 12px;
             VerticalLayout {
@@ -816,13 +821,25 @@ component FoldersDialog inherits Dialog {
     // Applying the choice (stopping the old sync, saving, starting the new one).
     in property <bool> busy;
     in property <string> error;
+    // Include mode: a check means "sync this one" and nothing else syncs. Otherwise a check means "not left out".
+    in property <bool> include-mode;
+    callback mode-changed(bool);
     callback toggle(int);
     callback expand(int);
     callback save();
 
     Text { text: @tr("Folders to sync"); font-size: Family.page-title; font-weight: Family.page-weight; }
+    // Full width: the longest choice is cut off in the narrow control column.
+    ComboBox {
+        enabled: !root.busy;
+        model: [@tr("All but the unticked folders"), @tr("Only the ticked folders")];
+        current-index: root.include-mode ? 1 : 0;
+        selected => { root.mode-changed(self.current-index == 1); }
+    }
     HintText {
-        text: @tr("Unchecked folders are not synced. Their copy on this computer moves to the .fastsync/trash folder; the cloud copy stays.");
+        text: root.include-mode
+            ? @tr("Only the checked folders are synced. A folder created later, here or in the cloud, and files outside them are not. The copy on this computer of a folder you leave unchecked moves to the .fastsync/trash folder; the cloud copy stays.")
+            : @tr("Unchecked folders are not synced. Their copy on this computer moves to the .fastsync/trash folder; the cloud copy stays. A folder created later, here or in the cloud, is synced.");
         avail: root.text-avail;
     }
     ScrollView {
@@ -890,7 +907,9 @@ component FoldersDialog inherits Dialog {
               }
             }
             if root.rows.length == 0: HintText {
-                text: @tr("No folders here: everything in the cloud will be synced.");
+                text: root.include-mode
+                    ? @tr("No folders here: there is nothing to choose. Go back and pick All folders.")
+                    : @tr("No folders here: everything in the cloud will be synced.");
                 avail: root.text-avail;
             }
         }
@@ -1442,6 +1461,8 @@ export component Main inherits Window {
     in-out property <bool> folders-open: false;
     in property <[FolderRow]> folders;
     in property <bool> folders-busy: false;
+    // The picker is in Include mode: only the ticked folders sync. Otherwise the unticked ones are left out.
+    in property <bool> folders-include: false;
     in property <string> folders-error;
     // The account the user asked to remove, until they confirm.
     in-out property <bool> remove-open: false;
@@ -1492,6 +1513,7 @@ export component Main inherits Window {
     callback mount-cloud(string);
     callback remove-account(string);
     callback edit-account(string);
+    callback folders-mode-changed(bool);
     callback folders-toggle(int);
     callback folders-expand(int);
     callback folders-save();
@@ -1733,6 +1755,8 @@ export component Main inherits Window {
         rows: root.folders;
         busy: root.folders-busy;
         error: root.folders-error;
+        include-mode: root.folders-include;
+        mode-changed(include) => { root.folders-mode-changed(include); }
         toggle(i) => { root.folders-toggle(i); }
         expand(i) => { root.folders-expand(i); }
         save => { root.folders-save(); }

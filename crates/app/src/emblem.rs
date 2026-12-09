@@ -4,7 +4,7 @@
 use fastsync_core::{
     accounts,
     db::Db,
-    engine::{excluded, ignored as builtin_ignored},
+    engine::{Scope, ignored as builtin_ignored},
     filestate::FileStates,
     ignore::{RULES, Rules},
     runner::Status,
@@ -117,10 +117,11 @@ pub fn sync_extension() {
 
 /// What FastSync never syncs: its own hidden folder, the folders the user unchecked, and what the rules file hides.
 /// `dir` is whether the path is a folder (a rule such as `build/` only matches one).
-fn ignored(rel: &str, dir: bool, unchecked: &[String], rules: &Rules) -> bool {
+fn ignored(rel: &str, dir: bool, scope: Scope, rules: &Rules) -> bool {
     // The built-in list (`.fastsync`, `.dropbox*`, `.DS_Store`, `*.part`, ...) by any name on the path.
     rel.split('/').any(builtin_ignored)
-        || excluded(rel, unchecked)
+        // The parents of a ticked folder (Include mode) are real folders that sync; their own files do not.
+        || if dir { scope.skips_dir(rel) } else { scope.skips(rel) }
         || if dir {
             rules.matches_dir(rel)
         } else {
@@ -383,7 +384,8 @@ impl AppSource {
 struct Acct {
     id: String,
     local: String,
-    excluded: Vec<String>,
+    /// `Account::scope`: the unchecked folders, and the ticked ones in Include mode.
+    scope: (Vec<String>, Option<Vec<String>>),
     word: &'static str,
     visible: bool,
     files: Option<Arc<FileStates>>,
@@ -399,7 +401,7 @@ fn snapshot() -> Vec<Acct> {
             Acct {
                 id: a.id.clone(),
                 local: a.local.trim_end_matches('/').to_owned(),
-                excluded: a.excluded.clone(),
+                scope: a.scope(),
                 word: word(st),
                 visible: matches!(st, Some(Status::Idle(_) | Status::Syncing(..))),
                 files: s.runners.get(&a.id).map(|r| r.files()),
@@ -427,7 +429,11 @@ impl Source for AppSource {
         if rel.is_empty() || rel.split('/').any(|c| c == "..") {
             return "none";
         }
-        if ignored(rel, Path::new(path).is_dir(), &a.excluded, &self.rules(a)) {
+        let scope = Scope {
+            except: &a.scope.0,
+            only: a.scope.1.as_deref(),
+        };
+        if ignored(rel, Path::new(path).is_dir(), scope, &self.rules(a)) {
             return "ignored";
         }
         inside(a.visible, a.files.as_deref(), rel, || {
@@ -539,7 +545,11 @@ mod tests {
     fn ignored_is_the_hidden_folder_the_unchecked_ones_and_what_the_rules_hide() {
         let rules = Rules::parse("*.tmp\ncache/\n");
         let unchecked = ["Photos/Raw".to_owned()];
-        let is = |rel: &str, dir: bool| ignored(rel, dir, &unchecked, &rules);
+        let scope = Scope {
+            except: &unchecked,
+            only: None,
+        };
+        let is = |rel: &str, dir: bool| ignored(rel, dir, scope, &rules);
         // `.fastsync` and everything in it; a name that merely starts like it is a normal folder.
         assert!(is(".fastsync", true) && is(".fastsync/trash/a", false));
         assert!(!is(".fastsync2", true) && !is(".fastsyncignore", false));
@@ -551,6 +561,21 @@ mod tests {
         // Rules: a folder-only rule hides a folder (and what is in it) but not a file of that name.
         assert!(is("x/a.tmp", false) && is("cache", true) && is("cache/a.txt", false));
         assert!(!is("cache", false) && !is("a.txt", false));
+    }
+
+    #[test]
+    fn in_include_mode_only_what_is_outside_the_ticked_folders_is_ignored() {
+        let only = ["Photos/2024".to_owned()];
+        let rules = Rules::default();
+        let scope = Scope {
+            except: &[],
+            only: Some(&only),
+        };
+        let is = |rel: &str, dir: bool| ignored(rel, dir, scope, &rules);
+        assert!(!is("Photos/2024/a.jpg", false) && !is("Photos/2024", true));
+        // A parent syncs as a folder, its own files and the other folders do not.
+        assert!(!is("Photos", true) && is("Photos/readme.txt", false) && is("Photos/2023", true) && is("Other", true));
+        assert!(is("top.txt", false) && !is("rules.fastsyncignore", false));
     }
 
     fn roots(list: &[(&str, &'static str, bool)]) -> BTreeMap<String, (&'static str, bool)> {

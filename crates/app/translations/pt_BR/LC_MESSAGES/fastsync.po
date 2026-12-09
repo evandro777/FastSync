@@ -648,8 +648,32 @@ msgid "Folders to sync"
 msgstr "Pastas a sincronizar"
 
 msgctxt "FoldersDialog"
-msgid "Unchecked folders are not synced. Their copy on this computer moves to the .fastsync/trash folder; the cloud copy stays."
-msgstr "Pastas desmarcadas não são sincronizadas. A cópia neste computador vai para a pasta .fastsync/trash; a cópia na nuvem continua lá."
+msgid "Unchecked folders are not synced. Their copy on this computer moves to the .fastsync/trash folder; the cloud copy stays. A folder created later, here or in the cloud, is synced."
+msgstr "Pastas desmarcadas não são sincronizadas. A cópia neste computador vai para a pasta .fastsync/trash; a cópia na nuvem continua lá. Uma pasta criada depois, aqui ou na nuvem, é sincronizada."
+
+msgctxt "FoldersDialog"
+msgid "Only the checked folders are synced. A folder created later, here or in the cloud, and files outside them are not. The copy on this computer of a folder you leave unchecked moves to the .fastsync/trash folder; the cloud copy stays."
+msgstr "Somente as pastas marcadas são sincronizadas. Uma pasta criada depois, aqui ou na nuvem, e os arquivos fora delas não são. A cópia neste computador de uma pasta que você deixar desmarcada vai para a pasta .fastsync/trash; a cópia na nuvem continua lá."
+
+msgctxt "FoldersDialog"
+msgid "No folders here: there is nothing to choose. Go back and pick All folders."
+msgstr "Nenhuma pasta aqui: não há o que escolher. Volte e escolha Todas as pastas."
+
+msgctxt "Tr"
+msgid "The chosen folder {} is gone on one side (renamed or deleted), so its copy on the other side would be deleted. Choose the new name in Edit if it was renamed."
+msgstr "A pasta escolhida {} sumiu de um dos lados (renomeada ou apagada), então a cópia no outro lado seria apagada. Se foi renomeada, escolha o novo nome em Editar."
+
+msgctxt "Tr"
+msgid "Tick at least one folder, or go back and choose All folders."
+msgstr "Marque pelo menos uma pasta, ou volte e escolha Todas as pastas."
+
+msgctxt "FoldersDialog"
+msgid "All but the unticked folders"
+msgstr "Todas menos as pastas desmarcadas"
+
+msgctxt "FoldersDialog"
+msgid "Only the ticked folders"
+msgstr "Só as pastas marcadas"
 
 msgctxt "FoldersDialog"
 msgid "Collapse"
@@ -803,7 +827,7 @@ msgctxt "SettingsDialog"
 msgid "Start at login"
 msgstr "Iniciar com o sistema"
 
-msgctxt "SettingsDialog"
+msgctxt "DisclosureRow"
 msgid "Advanced"
 msgstr "Avançado"
 
