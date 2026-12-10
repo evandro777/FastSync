@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The cloud with the two-way arrow of packaging/io.github.evandro777.FastSync.svg, scaled into the adaptive icon's
+     safe zone (66 of 108 dp). The desktop icon's 8 degree lean is left out: a vector drawable cannot skew. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="15.56"
+        android:translateY="11.84"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <path
+            android:pathData="M40,96H86A18,18 0 0,0 88,62A24,24 0 0,0 42,58A19,19 0 0,0 40,96Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="10"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M52,78H76M58,72L52,78L58,84M70,72L76,78L70,84"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="8"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>

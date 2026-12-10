@@ -25,6 +25,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import uniffi.fastsync_android.*
@@ -60,6 +62,9 @@ private fun Header(title: String) {
     TextButton(onClick = { State.page = State.page.parent() }) { Text(stringResource(R.string.back)) }
     Text(title, style = MaterialTheme.typography.headlineSmall)
 }
+
+/** How a pair is called on its card and in its pages: its phone folder (every new pair has the same Dropbox name). */
+internal fun pairName(local: String) = local.removePrefix("${Environment.getExternalStorageDirectory().path}/")
 
 /** The path of a folder picked in the phone's own storage; `null` for an SD card, a cloud app and the like. */
 private fun sharedPath(tree: Uri): String? {
@@ -105,6 +110,8 @@ private fun AddForm(account: String) {
             OutlinedButton(onClick = { State.message = ""; picker.launch(null) }) { Text(stringResource(R.string.choose_phone)) }
         }
         item { SwitchRow(stringResource(R.string.add_download_only), null, downloadOnly) { downloadOnly = it } }
+        folderChoice(dirs, choice, idle) { choice = it }
+        // After the choices it depends on, not before them.
         item {
             val everything = !choice.includeOnly && choice.excluded.isEmpty()
             Button(
@@ -122,7 +129,6 @@ private fun AddForm(account: String) {
                 },
             ) { Text(stringResource(if (everything) R.string.sync_all else R.string.sync_chosen)) }
         }
-        folderChoice(dirs, choice, idle) { choice = it }
     }
 }
 
@@ -159,8 +165,9 @@ internal fun LogPage(pair: Pair) {
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Header(stringResource(R.string.log_title, pair.cloud.ifEmpty { stringResource(R.string.root_name) }))
+            Header(stringResource(R.string.log_title, pairName(pair.local)))
             if (error.isNotEmpty()) Text(error)
+            if (lines == null && error.isEmpty()) Text(stringResource(R.string.loading))
             if (lines?.isEmpty() == true) Text(stringResource(R.string.log_empty))
         }
         // `scan` rows are timings of each run, which the card's "Last sync" already shows.
@@ -197,7 +204,7 @@ internal fun EditPage(id: String) {
     val idle = State.busy.isEmpty()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Header(stringResource(R.string.edit_title, pair.cloud.ifEmpty { stringResource(R.string.root_name) }))
+            Header(stringResource(R.string.edit_title, pairName(pair.local)))
             StatusLines()
         }
         item {
@@ -362,7 +369,7 @@ internal fun LazyListScope.folderChoice(dirs: Dirs, choice: Choice, enabled: Boo
             Text(stringResource(R.string.folders_tick_first), style = MaterialTheme.typography.bodySmall)
         }
     }
-    if (dirs.path.isNotEmpty()) item { FolderRow("..") { dirs.open(dirs.path.substringBeforeLast('/', "")) } }
+    if (dirs.path.isNotEmpty()) item { FolderRow(stringResource(R.string.up_folder)) { dirs.open(dirs.path.substringBeforeLast('/', "")) } }
     val found = dirs.names
     if (dirs.error.isNotEmpty()) {
         item { Text(dirs.error) }
@@ -374,12 +381,15 @@ internal fun LazyListScope.folderChoice(dirs: Dirs, choice: Choice, enabled: Boo
         items(found, key = { it }) { path ->
             val row = rowState(choice, path)
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val name = path.substringAfterLast('/')
+                // The name opens the folder, so the box carries it for TalkBack instead of a merged row.
                 Checkbox(
                     checked = row.checked,
                     enabled = enabled && row.enabled,
                     onCheckedChange = { on -> change(toggleChoice(choice, path, on)) },
+                    modifier = Modifier.semantics { contentDescription = name },
                 )
-                Text(path.substringAfterLast('/'), Modifier.weight(1f).clickable { dirs.open(path) }.padding(vertical = 12.dp))
+                Text(name, Modifier.weight(1f).clickable { dirs.open(path) }.padding(vertical = 12.dp))
             }
         }
     }
@@ -388,7 +398,7 @@ internal fun LazyListScope.folderChoice(dirs: Dirs, choice: Choice, enabled: Boo
 @Composable
 private fun ModeRow(name: String, selected: Boolean, enabled: Boolean, choose: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().selectable(selected, enabled, Role.RadioButton, onClick = choose),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, enabled, Role.RadioButton, onClick = choose),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RadioButton(selected = selected, onClick = null, enabled = enabled)
@@ -413,10 +423,11 @@ internal fun TrashPage(id: String) {
     val idle = State.busy.isEmpty()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Header(stringResource(R.string.trash_title, State.pairs.find { it.id == id }?.cloud.orEmpty().ifEmpty { stringResource(R.string.root_name) }))
+            Header(stringResource(R.string.trash_title, pairName(State.pairs.find { it.id == id }?.local.orEmpty())))
             Text(stringResource(R.string.trash_help), style = MaterialTheme.typography.bodySmall)
             StatusLines()
             if (error.isNotEmpty()) Text(error)
+            if (view == null && error.isEmpty()) Text(stringResource(R.string.loading))
         }
         val shown = view
         if (shown != null) {
@@ -558,8 +569,8 @@ private fun SignInAgain(id: String, idle: Boolean) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.account_title), style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.relogin_help), style = MaterialTheme.typography.bodySmall)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = own, onCheckedChange = { own = it })
+        Row(Modifier.toggleable(own, role = Role.Checkbox, onValueChange = { own = it }), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = own, onCheckedChange = null)
             Text(stringResource(R.string.own_client))
         }
         if (own) ClientFields(clientId, clientSecret, { clientId = it }, { clientSecret = it })

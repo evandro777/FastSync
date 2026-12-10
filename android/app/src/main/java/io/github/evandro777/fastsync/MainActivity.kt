@@ -1,5 +1,6 @@
 package io.github.evandro777.fastsync
 
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import androidx.activity.ComponentActivity
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
@@ -30,7 +33,14 @@ class MainActivity : ComponentActivity() {
         Schedule.reapply(this)
         State.run(this, getString(R.string.busy_starting)) { State.refresh(filesDir.path) }
         setContent {
-            MaterialTheme(if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            val dark = isSystemInDarkTheme()
+            // The system accent from Android 12, like the desktop follows the desktop's; the stock palette before.
+            val colors = when {
+                Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
+                dark -> darkColorScheme()
+                else -> lightColorScheme()
+            }
+            MaterialTheme(colors) {
                 Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.safeDrawingPadding().padding(16.dp)) {
                         BackHandler(State.page != Page.Main) { State.page = State.page.parent() }

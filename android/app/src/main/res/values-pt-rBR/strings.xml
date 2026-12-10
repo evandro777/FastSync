@@ -19,9 +19,11 @@
     <string name="own_client">Usar meu próprio client ID</string>
     <string name="client_id">Client ID</string>
     <string name="client_secret">Client secret</string>
-    <string name="own_client_help">Um app próprio do Dropbox evita o limite de uso que todos os usuários do login do rclone dividem. Veja docs/OWN-CLIENT-ID.md no projeto.</string>
+    <string name="own_client_help">Um app próprio do Dropbox evita o limite de uso que todos que usam o login embutido dividem. Passos: docs/OWN-CLIENT-ID.md no projeto.</string>
     <string name="signed_in">Login feito.</string>
-    <string name="no_folders">Nenhuma pasta ainda.</string>
+    <string name="no_folders">Nenhuma pasta ainda. Adicione um par de pastas para começar a sincronizar.</string>
+    <string name="loading">Carregando…</string>
+    <string name="up_folder">Subir uma pasta</string>
     <string name="add_pair">Adicionar par de pastas</string>
     <string name="access_off">O acesso a todos os arquivos está desativado.</string>
 
@@ -31,8 +33,11 @@
     <string name="last_sync">Última sincronização: %1$s</string>
     <string name="last_sync_errors">Última sincronização: %1$s, arquivos com falha: %2$d</string>
     <string name="paused">Pausado</string>
+    <string name="status_up_to_date">Atualizado</string>
+    <string name="status_syncing">Sincronizando…</string>
+    <string name="status_attention">Precisa de atenção</string>
     <string name="download_only">Somente download</string>
-    <string name="stopped">Parado: isso apagaria %1$d de %2$d arquivos.</string>
+    <string name="stopped">Isso apagaria %1$d de %2$d arquivos.</string>
     <string name="stopped_download_only">O Dropbox não tem mais esses arquivos. Apague-os aqui também (eles vão para a lixeira) ou deixe este par parado.</string>
     <string name="restore">Restaurar</string>
     <string name="delete_them">Apagar</string>
@@ -79,14 +84,14 @@
     <string name="log_title">Atividade: %1$s</string>
     <string name="log_empty">Nada ainda.</string>
     <string name="k_up">Enviado</string>
-    <string name="k_down">Baixado</string>
-    <string name="k_trash">Movido para a lixeira</string>
-    <string name="k_delcloud">Apagado no Dropbox</string>
+    <string name="k_down">Recebido</string>
+    <string name="k_trash">Removido aqui (na lixeira)</string>
+    <string name="k_delcloud">Removido no Dropbox</string>
     <string name="k_conflict">Conflito: as duas cópias foram mantidas</string>
-    <string name="k_error">Erro</string>
+    <string name="k_error">Problema</string>
     <string name="k_stopped">Parado</string>
     <string name="k_move">Movido</string>
-    <string name="k_movedir">Pasta movida</string>
+    <string name="k_movedir">Pasta renomeada</string>
     <string name="stop_folder">Todos os arquivos em %1$s</string>
     <string name="stop_share">Mais da metade dos arquivos</string>
 
@@ -144,7 +149,7 @@
     <string name="bg_wifi">Somente Wi-Fi</string>
     <string name="bg_charging">Somente carregando</string>
     <string name="bg_battery">Não com a bateria fraca</string>
-    <string name="transfers_title">Arquivos transferidos ao mesmo tempo: %1$d</string>
+    <string name="transfers_title">Transferências simultâneas: %1$d</string>
     <string name="trash_days_title">Manter arquivos na lixeira</string>
     <string name="days_7">7 dias</string>
     <string name="days_30">30 dias</string>
@@ -179,14 +184,14 @@
     <string name="err_not_empty">A pasta não está vazia.</string>
     <string name="root_name">Dropbox</string>
     <string name="sync_all">Sincronizar o Dropbox inteiro</string>
-    <string name="whole_dropbox">Dropbox: o Dropbox inteiro</string>
+    <string name="whole_dropbox">Dropbox inteiro</string>
     <string name="err_name_taken">Já existe um arquivo ou pasta com esse nome.</string>
     <string name="err_paused">Este par de pastas está pausado.</string>
     <string name="err_no_pair">Esse par de pastas não existe.</string>
     <string name="err_not_saved">Não foi possível salvar a alteração.</string>
     <string name="err_both_fields">Informe o client ID e o client secret, ou nenhum dos dois.</string>
     <string name="open_web">Abrir no dropbox.com</string>
-    <string name="full_check">Verificar tudo agora</string>
+    <string name="full_check">Forçar verificação completa</string>
     <string name="full_check_help">Sincroniza agora e lê a pasta inteira do Dropbox, não só o que mudou. Use se parecer que falta alguma alteração.</string>
     <string name="speed">%1$s/s</string>
 </resources>

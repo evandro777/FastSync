@@ -188,6 +188,14 @@ msgid "Problems"
 msgstr "Problemas"
 
 msgctxt "LogDialog"
+msgid "Loading…"
+msgstr "Carregando…"
+
+msgctxt "LogDialog"
+msgid "No files sent, received or removed yet. Entries older than 30 days are removed automatically."
+msgstr "Nenhum arquivo enviado, recebido ou removido ainda. Entradas com mais de 30 dias são removidas automaticamente."
+
+msgctxt "LogDialog"
 msgid "No problems recorded. Entries older than 30 days are removed automatically."
 msgstr "Nenhum problema registrado. Entradas com mais de 30 dias são removidas automaticamente."
 
@@ -320,7 +328,7 @@ msgid "scheduled"
 msgstr "agendada"
 
 msgctxt "Tr"
-msgid "Force full scan"
+msgid "Force full check"
 msgstr "Forçar verificação completa"
 
 msgctxt "Tr"
@@ -528,7 +536,7 @@ msgid "Pause"
 msgstr "Pausar"
 
 msgctxt "AccountCard"
-msgid "Force full scan…"
+msgid "Force full check…"
 msgstr "Forçar verificação completa…"
 
 msgctxt "AccountCard"
@@ -668,23 +676,23 @@ msgid "Only the checked folders are synced. A folder created later, here or in t
 msgstr "Somente as pastas marcadas são sincronizadas. Uma pasta criada depois, aqui ou na nuvem, e os arquivos fora delas não são. A cópia neste computador de uma pasta que você deixar desmarcada vai para a pasta .fastsync/trash; a cópia na nuvem continua lá."
 
 msgctxt "FoldersDialog"
-msgid "No folders here: there is nothing to choose. Go back and pick All folders."
-msgstr "Nenhuma pasta aqui: não há o que escolher. Volte e escolha Todas as pastas."
+msgid "No folders here: there is nothing to choose. Pick All but the unchecked folders above."
+msgstr "Nenhuma pasta aqui: não há o que escolher. Escolha Todas menos as pastas desmarcadas acima."
 
 msgctxt "Tr"
 msgid "The chosen folder {} is gone on one side (renamed or deleted), so its copy on the other side would be deleted. Choose the new name in Edit if it was renamed."
 msgstr "A pasta escolhida {} sumiu de um dos lados (renomeada ou apagada), então a cópia no outro lado seria apagada. Se foi renomeada, escolha o novo nome em Editar."
 
 msgctxt "Tr"
-msgid "Tick at least one folder, or go back and choose All folders."
-msgstr "Marque pelo menos uma pasta, ou volte e escolha Todas as pastas."
+msgid "Check at least one folder, or choose All but the unchecked folders."
+msgstr "Marque pelo menos uma pasta, ou escolha Todas menos as pastas desmarcadas."
 
 msgctxt "FoldersDialog"
-msgid "All but the unticked folders"
+msgid "All but the unchecked folders"
 msgstr "Todas menos as pastas desmarcadas"
 
 msgctxt "FoldersDialog"
-msgid "Only the ticked folders"
+msgid "Only the checked folders"
 msgstr "Só as pastas marcadas"
 
 msgctxt "FoldersDialog"
@@ -968,7 +976,7 @@ msgid "Delete"
 msgstr "Apagar"
 
 msgctxt "FullScanDialog"
-msgid "Force full scan"
+msgid "Force full check"
 msgstr "Forçar verificação completa"
 
 msgctxt "FullScanDialog"
@@ -980,7 +988,7 @@ msgid "Cancel"
 msgstr "Cancelar"
 
 msgctxt "FullScanDialog"
-msgid "Scan now"
+msgid "Check now"
 msgstr "Verificar agora"
 
 msgctxt "SettingsDialog"

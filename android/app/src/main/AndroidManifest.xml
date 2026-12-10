@@ -12,7 +12,8 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:label="FastSync"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@style/Theme.FastSync">
         <activity
             android:name=".MainActivity"
             android:exported="true">

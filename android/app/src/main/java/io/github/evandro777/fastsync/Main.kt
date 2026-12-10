@@ -5,7 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -17,6 +20,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,7 +51,8 @@ internal fun MainPage() {
                 }) { Text(stringResource(R.string.allow_access)) }
             }
         }
-        if (State.pairs.isEmpty()) item { Text(stringResource(R.string.no_folders)) }
+        // Not while the first load is still running: the list would claim there is nothing before it is read.
+        if (State.pairs.isEmpty() && idle) item { Text(stringResource(R.string.no_folders)) }
         items(State.pairs, key = { it.id }) { PairCard(it, idle) }
         item { Button(enabled = idle, onClick = { State.page = Page.Add }) { Text(stringResource(R.string.add_pair)) } }
     }
@@ -89,8 +94,9 @@ internal fun SignInBlock(idle: Boolean) {
     var id by rememberSaveable { mutableStateOf("") }
     var secret by rememberSaveable { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = own, onCheckedChange = { own = it })
+        // The whole row toggles, so TalkBack reads the label with the box and a tap on the words works.
+        Row(Modifier.toggleable(own, role = Role.Checkbox, onValueChange = { own = it }), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = own, onCheckedChange = null)
             Text(stringResource(R.string.own_client))
         }
         if (own) ClientFields(id, secret, { id = it }, { secret = it })
@@ -102,6 +108,35 @@ internal fun SignInBlock(idle: Boolean) {
                 State.scope.launch(Dispatchers.IO) { runCatching { cancelLogin() } }
             }) { Text(stringResource(R.string.cancel_sign_in)) }
         }
+    }
+}
+
+/** The state colours of the desktop's cards (green, blue, amber), also used for the space gauge. Readable on both themes. */
+private object Status {
+    val ok = Color(0xFF2E9E57)
+    val busy = Color(0xFF3B82F6)
+    val warning = Color(0xFFFFA000)
+}
+
+/** The dot and word of a card's state, as on the desktop. A word as well as a colour, so it never relies on colour alone. */
+@Composable
+private fun StatusLine(pair: Pair) {
+    val syncing = State.syncing == pair.id
+    val last = pair.lastRun
+    val (text, color) = when {
+        syncing -> stringResource(R.string.status_syncing) to Status.busy
+        pair.held != null -> stringResource(R.string.k_stopped) to Status.warning
+        pair.paused -> stringResource(R.string.paused) to MaterialTheme.colorScheme.onSurfaceVariant
+        pair.id in State.failed || (last != null && last.errors > 0UL) ->
+            stringResource(R.string.status_attention) to MaterialTheme.colorScheme.error
+        last == null -> stringResource(R.string.never_synced) to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> stringResource(R.string.status_up_to_date) to Status.ok
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.size(8.dp).background(color, CircleShape))
+        // Amber and green are too pale as text on a light surface: the dot carries the colour, the word stays readable.
+        val word = if (color == MaterialTheme.colorScheme.error) color else MaterialTheme.colorScheme.onSurface
+        Text(text, color = word, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -117,7 +152,7 @@ private fun SpaceGauge(space: Space) {
     val percent = (space.used.toDouble() / total.toDouble() * 100).toInt().coerceIn(0, 100)
     val color = when {
         percent >= 95 -> MaterialTheme.colorScheme.error
-        percent >= 80 -> Color(0xFFFFA000)
+        percent >= 80 -> Status.warning
         else -> MaterialTheme.colorScheme.primary
     }
     val label = stringResource(R.string.space_used, size(context, space.used), size(context, total), percent)
@@ -140,6 +175,9 @@ private fun PairCard(pair: Pair, idle: Boolean) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(pair.local.removePrefix("${Environment.getExternalStorageDirectory().path}/"), style = MaterialTheme.typography.titleMedium)
+            StatusLine(pair)
+            // The raw message from rclone or the system, as on the desktop card.
+            State.failed[pair.id]?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             Text(
                 if (pair.cloud.isEmpty()) stringResource(R.string.whole_dropbox) else stringResource(R.string.dropbox_folder, pair.cloud),
                 style = MaterialTheme.typography.bodySmall,
@@ -150,18 +188,17 @@ private fun PairCard(pair: Pair, idle: Boolean) {
             val tags = listOfNotNull(
                 if (pair.downloadOnly) stringResource(R.string.download_only) else null,
                 if (pair.includeOnly) stringResource(R.string.include_only_tag) else null,
-                if (pair.paused) stringResource(R.string.paused) else null,
             )
             if (tags.isNotEmpty()) Text(tags.joinToString(" · "), style = MaterialTheme.typography.labelMedium)
             val last = pair.lastRun
-            Text(
-                when {
-                    last == null -> stringResource(R.string.never_synced)
-                    last.errors == 0UL -> stringResource(R.string.last_sync, time(last.time))
-                    else -> stringResource(R.string.last_sync_errors, time(last.time), last.errors.toInt())
-                },
-                style = MaterialTheme.typography.bodySmall,
-            )
+            // "Never synced" is already the status word above.
+            if (last != null) {
+                Text(
+                    if (last.errors == 0UL) stringResource(R.string.last_sync, time(last.time))
+                    else stringResource(R.string.last_sync_errors, time(last.time), last.errors.toInt()),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             val stop = pair.held
             if (State.syncing == pair.id) {
                 SyncProgress()
@@ -172,13 +209,16 @@ private fun PairCard(pair: Pair, idle: Boolean) {
                 if (pair.downloadOnly) Text(stringResource(R.string.stopped_download_only), style = MaterialTheme.typography.bodySmall)
                 // A paused pair refuses to sync: an answer would be saved and then fail. Resume first.
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // Restore (the safe answer) is the filled button, as on the desktop; deleting is the outlined one.
+                    OutlinedButton(
+                        enabled = ready && !pair.paused,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        onClick = { syncNow(context, pair, delete = true) },
+                    ) { Text(stringResource(R.string.delete_them)) }
                     if (!pair.downloadOnly) {
-                        OutlinedButton(enabled = ready && !pair.paused, onClick = { syncNow(context, pair, delete = false) }) {
+                        Button(enabled = ready && !pair.paused, onClick = { syncNow(context, pair, delete = false) }) {
                             Text(stringResource(R.string.restore))
                         }
-                    }
-                    Button(enabled = ready && !pair.paused, onClick = { syncNow(context, pair, delete = true) }) {
-                        Text(stringResource(R.string.delete_them))
                     }
                 }
             }
@@ -213,6 +253,12 @@ private fun SyncProgress() {
         (if (p == null || p.total == 0UL) stringResource(R.string.progress_wait, what)
         else stringResource(R.string.progress_count, what, p.done.toInt(), p.total.toInt())) + speed,
     )
+    // Finished files over all of them; no bar of its own until the run has planned something.
+    if (p != null && p.total > 0UL) {
+        LinearProgressIndicator(progress = { (p.done.toFloat() / p.total.toFloat()).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    } else {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+    }
     if (!p?.path.isNullOrEmpty()) Text(p.path, style = MaterialTheme.typography.bodySmall, maxLines = 1)
     OutlinedButton(enabled = !State.cancelling, onClick = {
         State.cancelling = true
@@ -252,6 +298,11 @@ internal suspend fun CoroutineScope.runSync(context: Context, id: String, delete
                 is SyncResult.Cancelled -> context.getString(R.string.result_cancelled)
                 is SyncResult.Stopped -> ""
                 is SyncResult.Failed -> result.message
+            }
+            State.failed = when (val result = done.result) {
+                is SyncResult.Failed -> State.failed + (id to result.message)
+                is SyncResult.Done, is SyncResult.Stopped -> State.failed - id
+                is SyncResult.Cancelled -> State.failed
             }
         } finally {
             State.syncing = null

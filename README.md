@@ -11,7 +11,7 @@ Two-way folder sync for Dropbox, Google Drive, OneDrive and MEGA, built with Rus
 
 Page: <https://evandro777.github.io/FastSync/>
 
-![The FastSync window: one card per linked account with its status, the Pause, Open folder and Activity buttons and a ⋯ menu (Force full scan, Open in browser, Edit, Remove)](docs/screenshots/main.png)
+![The FastSync window: one card per linked account with its status, the Pause, Open folder and Activity buttons and a ⋯ menu (Force full check, Open in browser, Edit, Remove)](docs/screenshots/main.png)
 
 ## Disclaimer
 
@@ -24,7 +24,7 @@ Page: <https://evandro777.github.io/FastSync/>
 ## Why FastSync
 
 - **One app for four clouds.** Dropbox, Google Drive, OneDrive and MEGA (all but Dropbox are [experimental](#disclaimer)), several accounts at once, each with its own local folder.
-- **Light and fast.** Software renderer, no GL, no async runtime: about 27 MB of RAM. Local edits are seen at once (inotify) and cloud edits come from the service's change feed, so the whole cloud is not listed again. After the computer wakes from suspend the cloud is checked again within about 20 seconds (once the network is back). If something still seems missed, the card's ⋯ menu has **Force full scan** (harmless, but it can take several minutes on a large account).
+- **Light and fast.** Software renderer, no GL, no async runtime: about 27 MB of RAM. Local edits are seen at once (inotify) and cloud edits come from the service's change feed, so the whole cloud is not listed again. After the computer wakes from suspend the cloud is checked again within about 20 seconds (once the network is back). If something still seems missed, the card's ⋯ menu has **Force full check** (harmless, but it can take several minutes on a large account).
 - **Never loses your files.** Deletes go to `.fastsync/trash`, downloads are written to a temp file and renamed, and a **delete guard** stops any run that would remove more than half of your files (or every file of a folder that is still there but emptied, as an unmounted drive would be) until you answer on the card. A folder you delete yourself or replace with a new one while FastSync is running (a fresh `.git`, say), or that is deleted or renamed in the cloud, is not asked about as an emptied folder (the half rule still applies). **Delete them** covers the files the card was about; other deletes found since are judged by the same two rules.
 - **Real two-way sync, offline.** Everything stays on disk. A conflict keeps both copies, and renames, moves and copies are done in the cloud instead of being sent again.
 - **Selective sync, download-only mode and ignore rules** (`rules.fastsyncignore`, gitignore syntax, shared by all your computers).

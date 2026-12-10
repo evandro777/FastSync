@@ -50,6 +50,13 @@ internal object State {
     var progress by mutableStateOf<Progress?>(null)
     var cancelling by mutableStateOf(false)
 
+    /**
+     * Per pair: why its last run failed as a whole (a dead login, no network). Such a run writes no `scan` row, so
+     * `lastRun` alone would still read "Up to date". Kept in memory only: it is gone after a restart, which then
+     * shows the last finished run.
+     */
+    var failed by mutableStateOf(mapOf<String, String>())
+
     /** Per pair: the space of its Dropbox account (asked at most every 15 minutes) and who is signed in. */
     var spaces by mutableStateOf(mapOf<String, Space>())
     var users by mutableStateOf(mapOf<String, String>())

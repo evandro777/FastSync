@@ -34,7 +34,7 @@ class BusyService : Service() {
             )
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle(getString(R.string.busy_title))
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_tile)
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         return START_NOT_STICKY

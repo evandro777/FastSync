@@ -64,7 +64,7 @@ It has never been run in anger: the first PR is its real test.
   `resolve_held` would record nothing and the card never clears.
 - **Trash** (`trash`, `trash_restore`, `trash_empty`): `trash/<seconds>/<path>`; only numbered batches are listed.
   Restore never overwrites (`NameTaken`) and refuses a path with anything but plain components or a link on the way.
-  Restoring a file Dropbox deleted uploads it again; one from an unticked folder stays phone-only.
+  Restoring a file Dropbox deleted uploads it again; one from an unchecked folder stays phone-only.
 - **Sign in again** (`relogin`) uses `Rclone::reauth`: the new login is made and checked under a temporary name and
   replaces the old only if it works and `LOGIN_CANCELLED` is false. A different Dropbox account is not detected; the guard
   and the trash are what protect the files then. The Dropbox space gauge is asked once for the login (`about("login:")`)
@@ -75,7 +75,7 @@ It has never been run in anger: the first PR is its real test.
   errors are `Failure` variants Kotlin translates (`Throwable.text`); `Failure::Message` is raw rclone/OS text, shown as is.
 - **Quick runs:** `run_once` asks Dropbox's change feed instead of listing the folder (cursor in the pair's DB, a full
   scan at least daily or when settings change; details in `docs/ENGINE.md`, "One-shot sync"). Look for the log's `feed`
-  vs `full:rescan` scan rows when testing; untested against a real Dropbox. The Edit page's "Check everything now"
+  vs `full:rescan` scan rows when testing; untested against a real Dropbox. The Edit page's "Force full check"
   (`force_full_scan`) forgets the cursor and then runs Sync now. "Open on dropbox.com" is `web_url` (`web::dropbox_url`).
   The progress line's speed is `Rclone::speed` of the running pair's id (`RUNNING`), asked on every `progress()` poll.
 - Release builds are not minified: the UniFFI bindings and JNA load the library by reflection.
@@ -96,9 +96,13 @@ It has never been run in anger: the first PR is its real test.
 
 ## Folders page (Include / Exclude)
 
-Same choice as the desktop's folders dialog (`docs/ENGINE.md`, "Folder choice"): two radio rows, **All but the unticked folders** (Exclude) and **Only the ticked folders** (Include). The engine already honoured both (`Account::scope`). Ticks are **staged, saved once** as on the desktop: the page holds a `Choice` (`include_only`, `included`, `excluded`), `row_state` and `toggle_choice` are pure bridge functions over it (rows from the shared `accounts::pick_state`), and `save_choice` / `add_pair(.., choice)` write it in one `update_pair`. `folderChoice` (Screens.kt) is the picker shared by the Add and Folders pages. Each mode keeps its own list. An Include choice may never be empty (`Failure::TickOne`; the Save button is off then). Saving a choice that takes folders out asks for a yes first (`narrows`: what is out goes to the phone folder's trash, never the cloud copy). A `stopped` row `include:<dir>` has its own text. Untested on a phone.
+Same choice as the desktop's folders dialog (`docs/ENGINE.md`, "Folder choice"): two radio rows, **All but the unchecked folders** (Exclude) and **Only the checked folders** (Include). The engine already honoured both (`Account::scope`). Ticks are **staged, saved once** as on the desktop: the page holds a `Choice` (`include_only`, `included`, `excluded`), `row_state` and `toggle_choice` are pure bridge functions over it (rows from the shared `accounts::pick_state`), and `save_choice` / `add_pair(.., choice)` write it in one `update_pair`. `folderChoice` (Screens.kt) is the picker shared by the Add and Folders pages. Each mode keeps its own list. An Include choice may never be empty (`Failure::TickOne`; the Save button is off then). Saving a choice that takes folders out asks for a yes first (`narrows`: what is out goes to the phone folder's trash, never the cloud copy). A `stopped` row `include:<dir>` has its own text. Untested on a phone.
 
 A pair is always the **whole Dropbox** (the alias is `<login>:`, `Pair.cloud` is `""`, the UI says "the whole Dropbox"), narrowed by the choice; there is no per-pair cloud folder any more. The feed, web link and engine already handled an empty base. Pairs made by older builds with a cloud folder keep working.
+
+## Look and card status
+
+Wording follows the desktop (Activity, Sent/Received, Problem, "Force full check", "checked/unchecked"). Colours: dynamic from Android 12 (`MainActivity`), the stock Material palette before; the window theme is `Theme.FastSync` (platform DayNight, no action bar). The launcher icon is an adaptive icon built by hand from `packaging/io.github.evandro777.FastSync.svg` (flat tile colour, no skew: a vector drawable cannot skew). A card's state word and dot (`StatusLine`, Main.kt) come only from fields that already exist: `State.syncing`, `Pair.held`, `Pair.paused`, `State.failed`, `Pair.lastRun`. `State.failed` (pair id → message) is the only place a **whole-run** failure (dead login, no network) shows on the card: such a run writes no `scan` row, so `lastRun` would read "Up to date". It is in memory and set by `runSync` and `SyncWorker`; a restart shows the last finished run again. A background run (`SyncWorker`) does not set `State.syncing`, so a card shows no "Syncing…" for it. Untested on a phone (nothing renders without one).
 
 ## Not done
 

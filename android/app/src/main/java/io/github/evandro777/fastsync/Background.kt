@@ -94,7 +94,7 @@ object Alerts {
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
-            .setSmallIcon(if (quiet) android.R.drawable.stat_notify_sync else android.R.drawable.stat_notify_error)
+            .setSmallIcon(if (quiet) R.drawable.ic_tile else android.R.drawable.stat_notify_error)
             .setContentIntent(open)
             .setAutoCancel(true)
             // A failure that repeats every period must not make a sound every period.
@@ -132,6 +132,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
                 val folder = run.local.substringAfterLast('/')
                 when (val result = run.result) {
                     is SyncResult.Done -> {
+                        State.failed = State.failed - run.id
                         Alerts.clear(context, run.id)
                         if (run.changes > 0UL) {
                             val n = run.changes.toInt()
@@ -145,7 +146,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
                     is SyncResult.Stopped -> Alerts.show(
                         context, run.id, context.getString(R.string.n_stopped_title, folder), context.getString(R.string.n_stopped_text),
                     )
-                    is SyncResult.Failed -> Alerts.show(context, run.id, context.getString(R.string.n_failed_title, folder), result.message)
+                    is SyncResult.Failed -> {
+                        State.failed = State.failed + (run.id to result.message)
+                        Alerts.show(context, run.id, context.getString(R.string.n_failed_title, folder), result.message)
+                    }
                     is SyncResult.Cancelled -> {}
                 }
                 if (run.conflicts > 0UL) {
