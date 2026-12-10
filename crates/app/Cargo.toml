@@ -16,7 +16,7 @@ ksni ={ version = "0.3.7", default-features = false, features = ["async-io", "bl
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-winit-030"] }
 # `instance::raise` switches workspace; already in the tree through winit.
-x11rb = "0.13"
+x11rb = "0.14"
 
 [build-dependencies]
 slint-build = "1.19"
