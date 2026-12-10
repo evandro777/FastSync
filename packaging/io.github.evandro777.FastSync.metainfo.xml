@@ -27,6 +27,18 @@
     <launchable type="desktop-id">io.github.evandro777.FastSync.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="1.1.0" date="2026-12-10">
+            <description>
+                <ul>
+                    <li>New Android app (Dropbox): folder pairs, background sync, quick tile, Portuguese (Brazil); the APK is attached to each release</li>
+                    <li>Selective sync: choose Include or Exclude after login</li>
+                    <li>Linux file permissions are kept across syncs; optional "Make new scripts executable"</li>
+                    <li>Edits that keep the same size are now caught by their hash</li>
+                    <li>Shows the signed-in account on each card; the Activity log shows login renewals and plain login errors</li>
+                    <li>The window is raised across workspaces on X11</li>
+                </ul>
+            </description>
+        </release>
         <release version="1.0.0" date="2026-12-04">
             <description>
                 <ul>
