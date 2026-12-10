@@ -370,6 +370,12 @@ pub fn safe_rel(p: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != ".." && !ignored(c))
 }
 
+/// Two hashes of the same kind with different values: the bytes changed. Anything else (a missing hash, another kind)
+/// says nothing.
+fn hash_differs(before: Option<&(String, String)>, now: Option<&(String, String)>) -> bool {
+    matches!((before, now), (Some((k1, v1)), Some((k2, v2))) if k1 == k2 && v1 != v2)
+}
+
 /// True when `path` is one of the unchecked folders (`list`) or sits inside one.
 pub fn excluded(path: &str, list: &[String]) -> bool {
     list.iter().any(|e| is_within(path, e))
@@ -1586,6 +1592,16 @@ impl<R: Remote> Engine<R> {
                     continue;
                 }
             };
+            // Backends round times to 2 s, so an edit of the same size inside that window looks untouched: the hash
+            // kept at the last sync says otherwise. Marking the base's size as stale makes `decide` see a change.
+            let base = base.map(|mut b| {
+                // No hash in the listing (MEGA, a new file): nothing to compare, so no query.
+                let now = w.remote.as_ref().and_then(|r| r.hash.as_ref());
+                if now.is_some() && hash_differs(self.db.hash(&w.path).as_ref(), now) {
+                    b.remote.size = b.remote.size.wrapping_add(1);
+                }
+                b
+            });
             let remote = w.remote.as_ref().map(sig_item);
             let action = if self.ignore.matches(&w.path) {
                 // Dropbox's way: a rule that now matches a synced file removes the cloud copy and keeps the local one.

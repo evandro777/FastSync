@@ -193,6 +193,16 @@ impl Db {
             .optional()
     }
 
+    /// The cloud hash `(kind, value)` kept with the row of `path` by `set_hashed`, if any.
+    pub fn hash(&self, path: &str) -> Option<(String, String)> {
+        let h: Option<String> = self
+            .0
+            .query_row("SELECT r_hash FROM files WHERE path=?", [path], |r| r.get(0))
+            .optional()
+            .ok()??;
+        h.and_then(|h| h.split_once(':').map(|(k, v)| (k.to_string(), v.to_string())))
+    }
+
     /// Every known file, for the delete guard and for finding what vanished.
     pub fn all(&self) -> Result<Vec<(String, Base)>> {
         let mut st = self.0.prepare("SELECT l_size,l_mtime,r_size,r_mtime,path FROM files")?;
@@ -576,6 +586,16 @@ mod tests {
         db.set("a.txt", &base(1), "id1").unwrap();
         assert_eq!(db.by_id("id1").unwrap().unwrap().2, None);
         assert!(db.by_id("").unwrap().is_none() && db.by_id("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_kept_hash_is_read_back_and_a_plain_set_drops_it() {
+        let db = Db::memory().unwrap();
+        let h = ("md5".to_string(), "abc".to_string());
+        db.set_hashed("a.txt", &base(1), "id1", Some(&h)).unwrap();
+        assert_eq!(db.hash("a.txt"), Some(h));
+        db.set("a.txt", &base(1), "id1").unwrap();
+        assert_eq!((db.hash("a.txt"), db.hash("nope")), (None, None));
     }
 
     #[test]

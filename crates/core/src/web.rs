@@ -41,6 +41,19 @@ pub fn dropbox_url(path: &str, is_dir: bool) -> String {
     }
 }
 
+fn drive_url(id: &str) -> String {
+    format!("https://drive.google.com/open?id={}", enc(id))
+}
+
+/// MEGA's folder page by the folder's handle; the root (no folder, or no handle) opens the file manager.
+fn mega_url(folder: &str, handle: &str) -> String {
+    if handle.is_empty() || folder.is_empty() {
+        "https://mega.nz/fm".into()
+    } else {
+        format!("https://mega.nz/fm/{}", enc(handle))
+    }
+}
+
 /// The web page of `remote` (the path inside the account's cloud). Drive, OneDrive and MEGA need
 /// the provider's id of the item, which rclone's `stat` reports. MEGA opens the folder holding the file.
 pub fn page_url(rc: &Arc<Rclone>, acct: &Account, remote: &str) -> Result<String, String> {
@@ -53,7 +66,7 @@ pub fn page_url(rc: &Arc<Rclone>, acct: &Account, remote: &str) -> Result<String
     };
     match acct.kind.as_str() {
         "dropbox" => Ok(dropbox_url(remote, item.is_dir)),
-        "drive" => Ok(format!("https://drive.google.com/open?id={}", enc(id()?))),
+        "drive" => Ok(drive_url(id()?)),
         "onedrive" => {
             let (rc, name) = (rc.clone(), acct.id.clone());
             let token: Token = Box::new(move || rc.token(&name).map(|t| t.0));
@@ -65,12 +78,8 @@ pub fn page_url(rc: &Arc<Rclone>, acct: &Account, remote: &str) -> Result<String
             } else {
                 remote.rsplit_once('/').map_or("", |p| p.0)
             };
-            match rc.stat(&fs, folder)? {
-                Some(dir) if !dir.id.is_empty() && !folder.is_empty() => {
-                    Ok(format!("https://mega.nz/fm/{}", enc(&dir.id)))
-                }
-                _ => Ok("https://mega.nz/fm".into()),
-            }
+            let handle = rc.stat(&fs, folder)?.map(|d| d.id).unwrap_or_default();
+            Ok(mega_url(folder, &handle))
         }
         other => Err(format!("no web page known for {other}")),
     }
@@ -98,5 +107,20 @@ mod tests {
             dropbox_url("a&b/c#d?.txt", false),
             "https://www.dropbox.com/home/a%26b?preview=c%23d%3F.txt"
         );
+    }
+
+    #[test]
+    fn drive_and_mega_pages() {
+        assert_eq!(drive_url("1aB-_c"), "https://drive.google.com/open?id=1aB-_c");
+        assert_eq!(drive_url("a b&c"), "https://drive.google.com/open?id=a%20b%26c");
+        assert_eq!(mega_url("Docs", "h4ndl3"), "https://mega.nz/fm/h4ndl3");
+        assert_eq!(mega_url("Docs", ""), "https://mega.nz/fm");
+        assert_eq!(mega_url("", "rootHandle"), "https://mega.nz/fm");
+    }
+
+    #[test]
+    fn enc_keeps_only_unreserved_bytes() {
+        assert_eq!(enc("aZ09-_.~"), "aZ09-_.~");
+        assert_eq!(enc("é /"), "%C3%A9%20%2F");
     }
 }

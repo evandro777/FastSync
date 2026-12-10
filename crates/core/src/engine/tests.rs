@@ -4933,3 +4933,25 @@ fn a_file_the_db_takes_as_it_is_tells_the_file_manager() {
     let (dirty, all) = f.engine.files.take_dirty();
     assert!(all || dirty.contains(&"same.txt".to_string()), "{dirty:?}");
 }
+
+#[test]
+fn a_cloud_edit_of_the_same_size_inside_the_time_slack_is_seen_by_its_hash() {
+    let h = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert!(hash_differs(Some(&h("md5", "a")), Some(&h("md5", "b"))));
+    assert!(!hash_differs(Some(&h("md5", "a")), Some(&h("md5", "a"))));
+    // No hash on either side, or another kind: no proof of a change.
+    assert!(!hash_differs(None, Some(&h("md5", "b"))));
+    assert!(!hash_differs(Some(&h("md5", "a")), None));
+    assert!(!hash_differs(Some(&h("md5", "a")), Some(&h("sha1", "b"))));
+    // With that proof the file is a download, where the same stamps alone say "nothing changed".
+    let (s, mut base) = (
+        Sig { size: 5, mtime: 10_000 },
+        Base {
+            local: Sig { size: 5, mtime: 10_000 },
+            remote: Sig { size: 5, mtime: 10_000 },
+        },
+    );
+    assert_eq!(decide(Some(s), Some(s), Some(base)), Action::None);
+    base.remote.size += 1;
+    assert_eq!(decide(Some(s), Some(s), Some(base)), Action::Download);
+}
