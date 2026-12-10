@@ -21,10 +21,10 @@
     <string name="client_secret">Client secret</string>
     <string name="own_client_help">Your own Dropbox app avoids the usage limit that everyone using the built-in login shares. Steps: docs/OWN-CLIENT-ID.md in the project.</string>
     <string name="signed_in">Signed in.</string>
-    <string name="no_folders">No folders yet. Add a folder pair to start syncing.</string>
+    <string name="no_folders">No folders yet. Add an account to start syncing.</string>
     <string name="loading">Loading…</string>
     <string name="up_folder">Up one folder</string>
-    <string name="add_pair">Add folder pair</string>
+    <string name="add_pair">Add account</string>
     <string name="access_off">Access to all files is off.</string>
 
     <!-- Folder pair card -->
