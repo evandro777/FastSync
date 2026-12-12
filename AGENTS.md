@@ -117,7 +117,7 @@ Work on branches, PRs to `master`. CI: `ci.yml` (fmt, clippy, tests, MSRV, metai
 
 Release gotchas (each one broke a first release):
 
-- Bump the version in `Cargo.toml`, then run `cargo check` and commit `Cargo.lock`: CI uses `--locked`, so a stale lock fails every job.
+- Bump the version in `Cargo.toml`, then run `cargo check` and `cargo update --manifest-path android/rust/Cargo.toml -p fastsync-core`, and commit both `Cargo.lock` files: CI uses `--locked`, so a stale lock fails every job.
 - The metainfo needs a `<release version="X">` for the tag, or `flatpak.yml` fails.
 - `appimagetool` builds `.DirIcon` from a PNG at the AppDir root, not from the SVG. The icon must follow `docs/ICON-STYLE.md` (the same tile shape for every Fast app, flat colors only). Regenerate `packaging/io.github.evandro777.FastSync.png` when the SVG changes: `convert -background none -density 384 packaging/io.github.evandro777.FastSync.svg -resize 256x256 packaging/io.github.evandro777.FastSync.png`.
 - The first tag needs the one-time setup in `RELEASING.md`: the signing key and its secret, Pages, and the `v*` tag rule on the `github-pages` environment.
