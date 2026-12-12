@@ -106,7 +106,7 @@ The AppImage does not update itself, but it has update information built in, so 
 
 ## Android
 
-A small Android app for the same two-way sync, for **Dropbox** only. Each pair is one Dropbox folder and one folder in the phone's own storage (not an SD card). It uses the same engine, delete guard and local trash as the desktop app.
+A small Android app for the same two-way sync, for **Dropbox** only. Each pair is one Dropbox folder and one folder in the phone's own storage (not an SD card; inside Samsung's Secure Folder, that space's own storage). It uses the same engine, delete guard and local trash as the desktop app.
 
 Download `FastSync-<version>-arm64.apk` from [Releases](https://github.com/evandro777/FastSync/releases) and open it (Android asks you to allow installing from your browser or file manager). It needs a 64-bit ARM phone with Android 11 or later. A new release installs over the old one; the APK is signed with one key kept by the project.
 

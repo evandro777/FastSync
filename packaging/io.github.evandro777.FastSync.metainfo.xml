@@ -27,6 +27,14 @@
     <launchable type="desktop-id">io.github.evandro777.FastSync.desktop</launchable>
     <content_rating type="oars-1.1"/>
     <releases>
+        <release version="1.1.2" date="2026-12-12">
+            <description>
+                <ul>
+                    <li>Android: folder pairs can now be added inside Samsung's Secure Folder (the app refused every folder there)</li>
+                    <li>Android: progress and errors stay on screen while adding a pair or choosing its folders</li>
+                </ul>
+            </description>
+        </release>
         <release version="1.1.1" date="2026-12-12">
             <description>
                 <ul>

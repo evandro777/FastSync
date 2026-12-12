@@ -1,6 +1,7 @@
 //! What Kotlin calls. Every function blocks: call it off the main thread.
 use std::{
     fs,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError,
@@ -29,8 +30,14 @@ const LOGIN: &str = "login";
 fn login_name(id: &str) -> String {
     format!("{id}login")
 }
-/// Where folder pairs may live: the phone's own shared storage.
-const SHARED: &str = "/storage/emulated/0";
+/// Where folder pairs may live: the phone's own shared storage. Secure Folder, a work profile and a second user are
+/// other Android users, each with its own.
+static SHARED: LazyLock<String> = LazyLock::new(|| shared_of(fs::metadata("/proc/self").map_or(0, |m| m.uid())));
+
+/// An app's Linux uid is its Android user id × 100000 plus its app id.
+fn shared_of(uid: u32) -> String {
+    format!("/storage/emulated/{}", uid / 100_000)
+}
 /// The trash screen lists this many files at most (the newest).
 const TRASH_SHOWN: usize = 500;
 
@@ -635,7 +642,7 @@ pub fn save_choice(id: String, choice: Choice) -> Result<(), Failure> {
 
 fn check_local(local: &str, pairs: &[Account]) -> Result<(), Failure> {
     let path = Path::new(local);
-    let inside = path.strip_prefix(SHARED).is_ok_and(|rest| {
+    let inside = path.strip_prefix(&*SHARED).is_ok_and(|rest| {
         rest.components().next().is_some() && rest.components().all(|c| matches!(c, Component::Normal(_)))
     });
     if !inside {
@@ -1162,19 +1169,22 @@ mod tests {
 
     #[test]
     fn a_pair_folder_stays_inside_shared_storage_and_apart_from_others() {
+        let shared = SHARED.as_str();
         let taken = [Account {
-            local: format!("{SHARED}/Docs"),
+            local: format!("{shared}/Docs"),
             ..Account::default()
         }];
         for bad in [
-            SHARED.to_string(),
+            shared.to_string(),
             "/data/data/x".into(),
-            format!("{SHARED}/../x"),
-            format!("{SHARED}/docs/inner"),
-            format!("{SHARED}/Docs"),
+            format!("{shared}/../x"),
+            format!("{shared}/docs/inner"),
+            format!("{shared}/Docs"),
         ] {
             assert!(check_local(&bad, &taken).is_err(), "{bad}");
         }
-        assert!(check_local(&format!("{SHARED}/Other"), &taken).is_ok());
+        assert!(check_local(&format!("{shared}/Other"), &taken).is_ok());
+        assert_eq!(shared_of(10_234), "/storage/emulated/0");
+        assert_eq!(shared_of(15_010_234), "/storage/emulated/150");
     }
 }

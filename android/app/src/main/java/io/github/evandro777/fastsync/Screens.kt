@@ -102,33 +102,36 @@ private fun AddForm(account: String) {
         }
     }
     val idle = State.busy.isEmpty()
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Header(stringResource(R.string.add_pair)) }
-        item { StatusLines() }
-        item {
-            Text(if (local.isEmpty()) stringResource(R.string.phone_none) else stringResource(R.string.phone_chosen, local))
-            OutlinedButton(onClick = { State.message = ""; picker.launch(null) }) { Text(stringResource(R.string.choose_phone)) }
+    // The status stays outside the list: an error must show next to the button, however far the list is scrolled.
+    Column {
+        LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item { Header(stringResource(R.string.add_pair)) }
+            item {
+                Text(if (local.isEmpty()) stringResource(R.string.phone_none) else stringResource(R.string.phone_chosen, local))
+                OutlinedButton(onClick = { State.message = ""; picker.launch(null) }) { Text(stringResource(R.string.choose_phone)) }
+            }
+            item { SwitchRow(stringResource(R.string.add_download_only), null, downloadOnly) { downloadOnly = it } }
+            folderChoice(dirs, choice, idle) { choice = it }
+            // After the choices it depends on, not before them.
+            item {
+                val everything = !choice.includeOnly && choice.excluded.isEmpty()
+                Button(
+                    enabled = idle && State.allFiles && local.isNotEmpty() && !(choice.includeOnly && choice.included.isEmpty()),
+                    onClick = {
+                        State.run(context, context.getString(R.string.busy_adding), service = true) {
+                            withContext(Dispatchers.IO) { addPair(account, local, downloadOnly, choice) }
+                            State.refresh(context.filesDir.path)
+                            State.adding = null
+                            State.forget(account)
+                            State.page = Page.Main
+                            // As on the desktop, a new pair starts syncing at once (the pair's id is the login's).
+                            runSync(context, account)
+                        }
+                    },
+                ) { Text(stringResource(if (everything) R.string.sync_all else R.string.sync_chosen)) }
+            }
         }
-        item { SwitchRow(stringResource(R.string.add_download_only), null, downloadOnly) { downloadOnly = it } }
-        folderChoice(dirs, choice, idle) { choice = it }
-        // After the choices it depends on, not before them.
-        item {
-            val everything = !choice.includeOnly && choice.excluded.isEmpty()
-            Button(
-                enabled = idle && State.allFiles && local.isNotEmpty() && !(choice.includeOnly && choice.included.isEmpty()),
-                onClick = {
-                    State.run(context, context.getString(R.string.busy_adding), service = true) {
-                        withContext(Dispatchers.IO) { addPair(account, local, downloadOnly, choice) }
-                        State.refresh(context.filesDir.path)
-                        State.adding = null
-                        State.forget(account)
-                        State.page = Page.Main
-                        // As on the desktop, a new pair starts syncing at once (the pair's id is the login's).
-                        runSync(context, account)
-                    }
-                },
-            ) { Text(stringResource(if (everything) R.string.sync_all else R.string.sync_chosen)) }
-        }
+        StatusLines()
     }
 }
 
@@ -297,26 +300,29 @@ internal fun FoldersPage(id: String) {
         withContext(Dispatchers.IO) { saveChoice(id, choice) }
         State.page = Page.Main
     }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        item {
-            Header(stringResource(R.string.folders_title))
-            StatusLines()
-            if (error.isNotEmpty()) Text(error)
-        }
-        val now = draft
-        val before = saved
-        if (now != null && before != null) {
-            folderChoice(dirs, now, idle) { draft = it }
+    // The status stays outside the list, as on the Add form.
+    Column {
+        LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
-                Button(
-                    enabled = idle && now != before && !(now.includeOnly && now.included.isEmpty()),
-                    // Leaving something out moves its phone copy to the trash: ask first, as the cloud keeps its copy.
-                    onClick = { if (narrows(before, now)) narrowing = true else save(now) },
-                ) { Text(stringResource(R.string.save_folders)) }
+                Header(stringResource(R.string.folders_title))
+                if (error.isNotEmpty()) Text(error)
             }
-        } else if (error.isEmpty()) {
-            item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            val now = draft
+            val before = saved
+            if (now != null && before != null) {
+                folderChoice(dirs, now, idle) { draft = it }
+                item {
+                    Button(
+                        enabled = idle && now != before && !(now.includeOnly && now.included.isEmpty()),
+                        // Leaving something out moves its phone copy to the trash: ask first, the cloud keeps its copy.
+                        onClick = { if (narrows(before, now)) narrowing = true else save(now) },
+                    ) { Text(stringResource(R.string.save_folders)) }
+                }
+            } else if (error.isEmpty()) {
+                item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            }
         }
+        StatusLines()
     }
     val now = draft
     if (narrowing && now != null) {

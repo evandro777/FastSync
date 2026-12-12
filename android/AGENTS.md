@@ -5,7 +5,7 @@ found on the phone is in `docs/ENGINE.md` ("Android shared storage", "One-shot s
 
 ## What this is
 
-A Kotlin/Compose app that syncs Dropbox folders with folders on the phone's shared storage (`/storage/emulated/0`, with
+A Kotlin/Compose app that syncs Dropbox folders with folders on the phone's shared storage (`/storage/emulated/<Android user>`: 0 for the owner, another number in Samsung's Secure Folder or a work profile, so never hardcode it; with
 "All files access"). Dropbox only, arm64 only, minSdk 30, installed from a release APK (no Play Store). The sync engine is
 `crates/core`; Kotlin is a thin UI and a worker.
 
